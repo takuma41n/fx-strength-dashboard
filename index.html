@@ -236,6 +236,13 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
 #tooltip.on { opacity: 1; }
 #tooltip b { font-variant-numeric: tabular-nums; }
 
+/* --- 警告帯（データが古い・日付の自己点検に失敗） --- */
+.alert {
+  border: 1px solid var(--warning); border-radius: 10px; padding: 10px 14px; margin-top: 16px;
+  background: color-mix(in oklab, var(--warning) 12%, var(--surface)); font-size: 13px;
+}
+.alert b { font-weight: 600; }
+
 .scroll-x { overflow-x: auto; }
 .loading { color: var(--text-muted); padding: 40px 0; text-align: center; }
 .err { color: var(--delta-down); }
@@ -381,6 +388,41 @@ function sparkline(values, opts) {
   </svg>`;
 }
 
+/* データ更新が止まっているか。GitHub の定時実行は遅れたり抜けたりするので、
+   36時間を超え、かつその間に平日が2日以上あるときだけ警告する（週末明けに誤警告しない）。
+   戻り値は経過日数（警告不要なら 0）。 */
+function staleDays(genIso, now = new Date()) {
+  const gen = new Date(genIso);
+  if (Number.isNaN(gen.getTime())) return 0;
+  const hours = (now - gen) / 36e5;
+  const d = new Date(Date.UTC(gen.getUTCFullYear(), gen.getUTCMonth(), gen.getUTCDate()));
+  const end = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  let weekdays = 0;
+  for (d.setUTCDate(d.getUTCDate() + 1); d.getTime() <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+    const w = d.getUTCDay();
+    if (w !== 0 && w !== 6) weekdays++;
+  }
+  return hours > 36 && weekdays >= 2 ? Math.floor(hours / 24) : 0;
+}
+
+function alertsHtml(data) {
+  const out = [];
+  const days = staleDays(data.generated_at);
+  if (days) {
+    out.push(`<div class="alert" role="status"><b>データが ${days} 日更新されていません。</b>
+      以下のスコアは ${String(data.generated_at).slice(0, 10)} 時点のものです。
+      自動更新が遅れているか止まっています（GitHub の Actions タブから手動実行できます）。</div>`);
+  }
+  const fa = (data.checks || {}).fx_alignment;
+  if (fa && fa.ok === false) {
+    out.push(`<div class="alert" role="status"><b>為替の日付がずれている疑いがあります。</b>
+      AUDUSD と米国株の日次相関が、同日 ${fmt(fa.same_day, 2)} に対し1日ずらすと
+      ${fmt(Math.max(fa.if_fx_dates_late, fa.if_fx_dates_early), 2)} と高くなっています。
+      データ提供元の仕様変更の可能性があり、リスクレジーム柱が不正確になっているおそれがあります。</div>`);
+  }
+  return out.join("");
+}
+
 /* --- レンダリング --- */
 function render(data, narrative) {
   const s = data.scores;
@@ -402,7 +444,7 @@ function render(data, narrative) {
   $("#header-sub").textContent =
     `基準日 ${s.as_of} ／ データ更新 ${gen.toLocaleString("ja-JP", { dateStyle: "short", timeStyle: "short" })}${revNote}`;
 
-  const out = [];
+  const out = [alertsHtml(data)];
 
   /* ===== ヒーロー: リスクレジーム ===== */
   const rg = s.regime;
