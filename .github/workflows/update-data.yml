@@ -2,13 +2,20 @@ name: Update FX data
 
 on:
   schedule:
-    # 平日 04:40 UTC = 日本時間 13:40。前営業日の米国終値と当日のアジア時間の
-    # 値はこの時点で揃っている。GitHub の schedule は混雑で実発火が 1.5〜4 時間
-    # 遅れるのが常態（2026-08 実測: 06:10 設定に対し 07:38〜10:03 発火）なので、
-    # 遅延を織り込んでも narrative routine（07:40 UTC = 16:40 JST）より先に
-    # data.json が着地するよう早めに設定している。
-    - cron: "40 4 * * 1-5"
+    # GitHub の schedule は混雑で大きく遅れ、時々まるごと抜ける。実測（UTC の発火時刻の中央値）:
+    #   2026-09 9.5時 / 10月 10.8時 / 11月 13.3時（設定は 04:40）、12月初めは約24時間遅れ。
+    #   遅れが24時間を超えると日付が飛ぶ（8/31〜12/4 の70営業日のうち 12/2 は発表なし）。
+    # そこで1日3回にずらして設定し、どれかが遅れても1日1回は着地させる。
+    # concurrency で直列化されるので重なっても壊れない。変更が無ければコミットしない。
+    - cron: "17 22 * * 1-5"   # 日本時間 火〜土 7:17。前日の NY 引けまで入った値
+    - cron: "40 4 * * 1-5"    # 日本時間 月〜金 13:40。アジア時間の途中値
+    - cron: "23 11 * * 1-5"   # 日本時間 月〜金 20:23。予備
   workflow_dispatch:
+    inputs:
+      backfill:
+        description: "git 履歴から発表時の記録（published）を復元する（初回に1回だけ）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,6 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 復元には過去の data.json がすべて要る。通常は最新の1コミットだけで足りる
+          fetch-depth: ${{ inputs.backfill && '0' || '1' }}
 
       - uses: actions/setup-python@v5
         with:
@@ -34,7 +44,7 @@ jobs:
         run: python -u fetch_market.py
 
       - name: Compute scores
-        run: python -u score.py --quiet
+        run: python -u score.py --quiet ${{ inputs.backfill && '--backfill-snapshots' || '' }}
 
       - name: Compute commodity scores
         # コモディティ側の失敗で FX の日次更新を止めない
@@ -42,7 +52,7 @@ jobs:
         run: python -u score_commodities.py --quiet
 
       - name: Report backtest
-        # 失敗させたくはないが、的中率の推移はログに残しておきたい
+        # 失敗させたくはないが、成績の推移はログに残しておきたい
         continue-on-error: true
         run: python -u score.py --backtest
 
@@ -60,4 +70,6 @@ jobs:
           fi
           git add data.json
           git commit -m "chore: update data.json ($(date -u +%Y-%m-%d))"
-          git push
+          # 見立て（narrative）の push と行き違ったら、取り直して1回だけ再試行する。
+          # 触るファイルが違うので rebase は衝突しない
+          git push || { git pull --rebase origin main && git push; }

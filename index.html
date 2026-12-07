@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FX通貨強弱・方向性ダッシュボード</title>
+<title>FX通貨強弱ダッシュボード（市場ベース）</title>
 <style>
 /* ------------------------------------------------------------------
    カラートークン
@@ -193,6 +193,12 @@ h2 { font-size: 15px; font-weight: 600; margin: 0 0 3px; }
 .driver { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); padding: 1.5px 0; }
 .driver b { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text-primary); }
 .pair-flag { font-size: 11.5px; color: var(--text-muted); margin-top: 8px; display: flex; gap: 6px; align-items: flex-start; }
+/* 判定の実績・暫定・金利の効き具合。文字は常にインク色で、警告は枠線の色だけが持つ */
+.pair-meta { margin-top: 9px; border-top: 1px solid var(--grid); padding-top: 8px; font-size: 11.5px;
+  color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; }
+.tag { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 7px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; margin-right: 5px; }
+.tag.warn { border-color: var(--warning); color: var(--text-primary); }
 
 /* --- ヒートマップ --- */
 table.grid { width: 100%; border-collapse: separate; border-spacing: 2px; font-size: 13px; }
@@ -236,6 +242,13 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
 #tooltip.on { opacity: 1; }
 #tooltip b { font-variant-numeric: tabular-nums; }
 
+/* --- 警告帯（データが古い・日付の自己点検に失敗） --- */
+.alert {
+  border: 1px solid var(--warning); border-radius: 10px; padding: 10px 14px; margin-top: 16px;
+  background: color-mix(in oklab, var(--warning) 12%, var(--surface)); font-size: 13px;
+}
+.alert b { font-weight: 600; }
+
 .scroll-x { overflow-x: auto; }
 .loading { color: var(--text-muted); padding: 40px 0; text-align: center; }
 .err { color: var(--delta-down); }
@@ -245,8 +258,8 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
 <div class="wrap">
 
 <header>
-  <h1>FX通貨強弱・方向性ダッシュボード</h1>
-  <span class="badge" id="phase-badge">Phase 1</span>
+  <h1>FX通貨強弱ダッシュボード</h1>
+  <span class="badge" id="model-badge" title="金利・株・VIX・商品の値動きだけから計算しています">市場ベース</span>
   <nav class="tabs"><a href="./" class="on">FX</a><a href="commodities.html">コモディティ</a></nav>
   <span class="spacer"></span>
   <button class="ghost" id="theme-btn" type="button">テーマ切替</button>
@@ -261,6 +274,9 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
     <h3>何を見ているか</h3>
     <p>USD / EUR / JPY / GBP / AUD / CHF の6通貨をそれぞれスコア化し、その差からペアの方向性を出しています。
     メイン7ペアはこの6通貨で閉じるので、通貨のスコアが決まればペアの方向は自動的に決まります。</p>
+    <p>使っているのは<em>市場の値動き</em>（各国10年国債利回り・株価・VIX・HYスプレッド・銅・原油など）だけです。
+    インフレや雇用などのマクロ統計、中銀の政策見通しは入っていません。それらは「Claude の見立て」で補います。
+    つまりこのスコアは「市場がすでに織り込んだもの」を通貨ごとに整理したもので、「これから織り込まれるもの」の予測ではありません。</p>
 
     <h3>「水準」ではなく「変化」で見る</h3>
     <p>数日〜2週間のスイングで為替を動かすのは金利の絶対水準ではなく変化です。
@@ -271,26 +287,22 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
     <p>各柱は6通貨の平均が必ずゼロになるよう揃えています。全通貨の金利が同時に上がっても
     誰も強くならないためです。したがってスコアは「他の5通貨と比べてどうか」を意味します。</p>
 
-    <h3>確信度はスコアと別物</h3>
-    <p>5本柱すべてが同じ方向を向いたシグナルと、1本の柱だけで押し切っているシグナルは意味が違います。
-    確信度は「柱の符号の一致度 × スコアの大きさ」で、スコアとは独立に表示しています。</p>
+    <h3>確信度は「当たる確率」ではない</h3>
+    <p>確信度は「柱の向きの一致度 × スコアの大きさ」です。すべての柱が同じ向きを向いているほど高くなり、
+    1本の柱だけで押し切っている判定と区別できます。ただし的中確率ではありません。
+    確信度の高い判定ほど当たりやすいという裏付けは、現時点の成績にはありません。</p>
 
-    <h3>中立ゾーンを広く取っている理由</h3>
-    <p>バックテストすると翌10営業日の的中率はスコアの強さと単調に上がりました
-    （|スコア差| ≧15 で 51.2%、≧30 で 53.9%、≧45 で 58.2%、≧60 で 60.6%）。
-    一方で閾値を設けず弱いシグナルまで拾うと 46.2% と50%を割ります。
-    つまり弱いスコアは無情報どころか逆効果なので、±30未満は「シグナルなし」として中立に倒しています。
-    なお日次サンプルは重複が大きく、高閾値の的中率は件数が少ないため統計的に有意とまでは言えません。</p>
+    <h3>成績（データ更新のたびに自動で計算）</h3>
+    <div id="track-record"><p>読み込み中…</p></div>
 
     <h3>金利差 vs 為替の乖離</h3>
-    <p>柱①（金利）と柱④（リスク）は市場が<em>既に織り込んでいるもの</em>、
-    柱②（インフレ）と柱③（景気）は<em>これから織り込まれるもの</em>です。
-    乖離パネルは前者と価格のズレを見ています。プラスなら金利差の動き以上に為替が動いている（走りすぎ）、
+    <p>乖離パネルは、金利差の動きと為替の動きのズレを見ています。プラスなら金利差の動き以上に為替が動いている（走りすぎ）、
     マイナスなら金利差が動いたのに為替が追随していない（出遅れ）ことを示します。</p>
 
-    <h3>Phase 1 の限界</h3>
-    <p>現在は日次で取れる市場データのみで、全体設計のウェイトの73%を実装しています。
-    インフレ（12%）と景気・雇用（15%）の柱は Phase 2 で各国の公式統計APIから追加します。
+    <h3>このスコアに入っていないもの</h3>
+    <p>当初はインフレ（12%）と景気・雇用（15%）の柱を各国の公式統計から足す計画でしたが、見送りました。
+    月次の統計を足しても数日〜2週間の方向を当てる力が上がる見込みが薄く、マクロ材料は「Claude の見立て」で扱うほうが
+    中身を説明できるためです。いまの重みは金利40%・リスク25%・固有要因8%を合計1に直したものです。
     金利の柱は全通貨とも10年国債利回りで揃えています。もとは2年（政策期待を代表する年限）でしたが、
     CHF だけ2年の無料日次ソースが全滅していたためです。10年は政策期待に加えてタームプレミアムも
     含む点に注意してください。</p>
@@ -381,6 +393,128 @@ function sparkline(values, opts) {
   </svg>`;
 }
 
+/* データ更新が止まっているか。GitHub の定時実行は遅れたり抜けたりするので、
+   36時間を超え、かつその間に平日が2日以上あるときだけ警告する（週末明けに誤警告しない）。
+   戻り値は経過日数（警告不要なら 0）。 */
+function staleDays(genIso, now = new Date()) {
+  const gen = new Date(genIso);
+  if (Number.isNaN(gen.getTime())) return 0;
+  const hours = (now - gen) / 36e5;
+  const d = new Date(Date.UTC(gen.getUTCFullYear(), gen.getUTCMonth(), gen.getUTCDate()));
+  const end = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  let weekdays = 0;
+  for (d.setUTCDate(d.getUTCDate() + 1); d.getTime() <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+    const w = d.getUTCDay();
+    if (w !== 0 && w !== 6) weekdays++;
+  }
+  return hours > 36 && weekdays >= 2 ? Math.floor(hours / 24) : 0;
+}
+
+function alertsHtml(data) {
+  const out = [];
+  const days = staleDays(data.generated_at);
+  if (days) {
+    out.push(`<div class="alert" role="status"><b>データが ${days} 日更新されていません。</b>
+      以下のスコアは ${String(data.generated_at).slice(0, 10)} 時点のものです。
+      自動更新が遅れているか止まっています（GitHub の Actions タブから手動実行できます）。</div>`);
+  }
+  const fa = (data.checks || {}).fx_alignment;
+  if (fa && fa.ok === false) {
+    out.push(`<div class="alert" role="status"><b>為替の日付がずれている疑いがあります。</b>
+      AUDUSD と米国株の日次相関が、同日 ${fmt(fa.same_day, 2)} に対し1日ずらすと
+      ${fmt(Math.max(fa.if_fx_dates_late, fa.if_fx_dates_early), 2)} と高くなっています。
+      データ提供元の仕様変更の可能性があり、リスクレジーム柱が不正確になっているおそれがあります。</div>`);
+  }
+  return out.join("");
+}
+
+/* 成績の説明文。固定の数字を HTML に書くと成績が変わっても説明だけ古いまま残るので
+   （2026-08〜12 に実際に起きた）、data.json の track_record から毎回組み立てる。 */
+const hitPct = ht => ht && ht[1] ? (ht[0] / ht[1] * 100).toFixed(1) + "%" : "—";
+/* 当たり回数が「表が出る確率1/2のコイン」で出る範囲か（正規近似で |z| < 2）。 */
+const withinChance = ht => !ht || !ht[1] || Math.abs(ht[0] - ht[1] / 2) / Math.sqrt(ht[1] / 4) < 2;
+const VERDICT = {
+  insufficient: "まだ判定できません（発表日数が足りません）",
+  edge: "事前に決めた基準を満たしました（優位性あり）",
+  adverse: "逆方向に外れています（t値 −2 以下）",
+  none: "優位性は確認できません",
+};
+/* 発表時の記録のうち、現行の版と、件数が少ない間に参考として並べる直前の版 */
+function publishedVersions(s) {
+  const pub = (s.track_record || {}).published;
+  if (!pub || !pub.versions) return { cur: null, ref: null, curV: null, refV: null };
+  const curV = String(pub.current_version);
+  const cur = pub.versions[curV] || null;
+  const older = Object.keys(pub.versions).filter(v => Number(v) < Number(curV)).sort((a, b) => b - a);
+  const refV = older.length ? older[0] : null;
+  return { cur, ref: refV ? pub.versions[refV] : null, curV, refV };
+}
+function publishedHtml(s) {
+  const { cur, ref, curV, refV } = publishedVersions(s);
+  if (!cur && !ref) return "";
+  const line = (st) => `局面単位（同じ向きの判定が続いた一続きを1回と数える）で、
+    翌5営業日 <b>${st.episodes.h5[0]}/${st.episodes.h5[1]}回</b>、翌10営業日 <b>${st.episodes.h10[0]}/${st.episodes.h10[1]}回</b>
+    当たり${withinChance(st.episodes.h5) && withinChance(st.episodes.h10) ? "（コインを投げても出る範囲）" : ""}`;
+  let html = "<p><b>実際に画面に出た判定の成績</b>（発表した時点の値と為替で計測）: ";
+  html += cur
+    ? `現行の計算式（版${curV}、${cur.from}〜）は発表 ${cur.days} 日。${cur.episodes.h5[1] ? line(cur) + "。" : "結果が出た判定はまだありません。"}
+       判定: ${VERDICT[cur.verdict] || cur.verdict}`
+    : `現行の計算式（版${curV}）の発表記録はまだありません。`;
+  if (ref && (!cur || cur.days < 60)) {
+    html += `<br>参考: 1つ前の計算式（版${refV}、${ref.from}〜${ref.to}、発表 ${ref.days} 日）では ${line(ref)}。
+      ${ref.pnl && ref.baseline ? `損益は年率 ${fmt(ref.pnl.annual, 1)}%（t値 ${ref.pnl.t}）、全ペア買い持ちは ${fmt(ref.baseline.annual, 1)}%。` : ""}`;
+  }
+  return html + "</p>";
+}
+function trackRecordHtml(s) {
+  const tr = (s.track_record || {}).recomputed;
+  if (!tr) return "<p>成績は次回のデータ更新後に表示されます。</p>";
+  const ladder = tr.ladder.filter(r => r.threshold > 0)
+    .map(r => `≧${r.threshold} で ${hitPct(r.h10)}`).join("、");
+  const { cur } = publishedVersions(s);
+  const edge = cur && cur.verdict === "edge";
+  return `${publishedHtml(s)}
+    <p>確定データで過去のスコアを計算し直すと（${tr.period[0]}〜${tr.period[1]}、${tr.days}営業日）、
+    中立でない判定の的中率は翌5営業日 <b>${hitPct(tr.overall.h5)}</b>（${tr.overall.h5[1]}件）、
+    翌10営業日 <b>${hitPct(tr.overall.h10)}</b>（${tr.overall.h10[1]}件）でした。
+    翌10営業日を閾値別に見ると ${ladder} で、${tr.monotonic
+      ? "閾値を上げるほど上がっています。"
+      : "閾値を上げても上がっていません。"}
+    これは後から届いた金利も使って計算し直した数字で、実際に画面に出た判定より有利な参考値です。</p>
+    <p>${edge
+      ? "実際に画面に出た判定の成績は、事前に決めた基準（発表250日以上・t値2以上・全ペア買い持ちよりシャープが高い）を満たしています。"
+      : "<b>現状、このスコアに方向を当てる優位性は確認されていません。</b>「今どの通貨に何が効いているか」を整理する道具として使ってください。"}</p>
+    <p>中立ゾーン（スコア差 ±30 未満）は2026年8月に較正した値です。${tr.monotonic ? "" :
+      "今の成績では閾値を上げても的中率が上がらないので、この境界に統計的な裏付けはありません。"}
+    計算式を据え置いているのは、後から閾値を動かすと過去の成績と比べられなくなるためです。
+    日次の判定は前後で重なっているので（10日保有なら実質的に独立なのは約1/10）、件数ほどの確かさはありません。</p>`;
+}
+
+/* --- 改定（発表後に判定が変わる）の要約 --- */
+const REVISION_MIN_DAYS = 10;   // 現行の版の確定済み発表がこれ未満なら前の版の参考値を出す
+const LAG_PROVISIONAL = 3;      // 金利がこの営業日数以上届いていなければ「暫定」
+function flipSummary(rev, pair) {
+  if (!rev) return null;
+  if ((rev.settled_days || 0) >= REVISION_MIN_DAYS && rev.by_pair_flip) {
+    const rows = pair ? [rev.by_pair_flip[pair] || [0, 0]] : Object.values(rev.by_pair_flip);
+    const changed = rows.reduce((a, r) => a + r[0], 0), total = rows.reduce((a, r) => a + r[1], 0);
+    if (total) return { pct: Math.round(changed / total * 100), days: rev.settled_days, ref: false };
+  }
+  if (rev.reference) return { pct: Math.round(rev.reference.pair_flip_pct), days: rev.reference.days, ref: true };
+  return null;
+}
+const flipText = f => !f ? "" : f.ref
+  ? `前の計算式では発表後に判定の約${f.pct}%が変わりました`
+  : `発表後に判定が変わった割合 ${f.pct}%（確定済み ${f.days}日）`;
+
+const RATE_LINK = {
+  working: ["金利差が効いている", "金利差の変化と同じ向きに為替が動いています。"],
+  off: ["金利差が効いていない", "金利差が動いても為替はそれと関係なく動いています。金利柱の寄与は割り引いて読んでください。"],
+  inverse: ["金利差と逆に動いている", "金利差の変化と逆向きに為替が動いています。金利柱はこのペアでは逆に働いている可能性があります。"],
+  mixed: ["金利差の効きは不明瞭", "測り方によって結果が割れます。"],
+  unknown: ["金利差の効きは計測中", "データが足りません。"],
+};
+
 /* --- レンダリング --- */
 function render(data, narrative) {
   const s = data.scores;
@@ -391,18 +525,22 @@ function render(data, narrative) {
   const strongest = order[0], weakest = order[order.length - 1];
   const maxAbs = Math.max(50, ...CCY.map(c => Math.abs(s.currencies[c].score)));
 
-  $("#phase-badge").textContent = `Phase ${data.phase} · 実装ウェイト ${Math.round(s.implemented_weight * 100)}%`;
+  if (data.model_version) $("#model-badge").textContent = `市場ベース · 計算式 版${data.model_version}`;
   const gen = new Date(data.generated_at);
   const rev = s.revisions;
   // 金利系列が数日遅れて届くため、発表済みの日付のスコアが後から書き換わる。
   // 黙って起きると「あの日の見立て」が何に対するものだったか追えなくなる。
-  const revNote = rev && rev.dates
-    ? ` ／ 発表後に改定された日 ${rev.dates}日・最大${fmt(rev.max_abs)}点`
-    : "";
+  let revNote = "";
+  if (rev && rev.settled_days === undefined && rev.dates) {
+    revNote = ` ／ 発表後に改定された日 ${rev.dates}日・最大${fmt(rev.max_abs)}点`;   // 旧形式の data.json
+  } else {
+    const f = flipSummary(rev);
+    if (f) revNote = ` ／ 金利の到着遅れで、${flipText(f)}`;
+  }
   $("#header-sub").textContent =
     `基準日 ${s.as_of} ／ データ更新 ${gen.toLocaleString("ja-JP", { dateStyle: "short", timeStyle: "short" })}${revNote}`;
 
-  const out = [];
+  const out = [alertsHtml(data)];
 
   /* ===== ヒーロー: リスクレジーム ===== */
   const rg = s.regime;
@@ -461,16 +599,21 @@ function render(data, narrative) {
     // 金利柱は重み最大。その入力が止まっている通貨は「観測ゼロで窓だけ動いた」
     // 結果を見ている可能性があるので、鮮度を隠さない。
     const fresh = (s.rate_freshness || {})[c] || {};
+    // 金利が3営業日以上届いていない通貨の金利柱は、後から届く観測で書き換わる「暫定」の値
+    const lagging = fresh.stale || (fresh.lag_bd ?? 0) >= LAG_PROVISIONAL;
+    const lagText = fresh.lag_bd != null
+      ? `金利は基準日の ${fresh.lag_bd} 営業日前の観測まで${c === "AUD" ? "（豪10年は週1回の更新）" : ""}`
+      : (fresh.last_date ? `金利データ最終観測 ${fresh.last_date}（${fresh.stale_days}日前）` : "");
     const tipHtml = `<b>${c}</b> スコア <b>${fmt(info.score)}</b><br>
       金利（10年） <b>${fmt(info.pillars.rates)}</b><br>
       リスクレジーム <b>${fmt(info.pillars.risk)}</b><br>
       固有要因 <b>${fmt(info.pillars.idio)}</b>${info.idio_note ? "（" + info.idio_note + "）" : ""}<br>
       <span style="color:var(--text-muted)">${rate.label} ${abs(rate.value, 3)}%（20日 ${fmt(rate.d20, 0)}bp）</span>
-      ${fresh.last_date ? `<br><span style="color:${fresh.stale ? "var(--warning)" : "var(--text-muted)"}">金利データ最終観測 ${fresh.last_date}（${fresh.stale_days}日前）${fresh.stale ? " — この通貨の金利柱は新しい観測なしで動いています" : ""}</span>` : ""}
+      ${lagText ? `<br><span style="color:${lagging ? "var(--warning)" : "var(--text-muted)"}">${lagText}${lagging ? " — この通貨の金利柱は暫定で、後から届く観測で書き換わります" : ""}</span>` : ""}
       ${view ? `<br><br>Claude: 機械スコアより${view === "up" ? "強気" : "弱気"}<br>${nv.note}` : ""}`;
     out.push(`<div class="bar-row" data-tip="${encodeURIComponent(tipHtml)}">
       <div class="ccy">${c}${rate.proxy ? '<span style="color:var(--text-muted);font-weight:400">*</span>' : ""}${
-        fresh.stale ? `<span style="color:var(--warning);font-weight:400;font-size:11px" title="金利データが${fresh.stale_days}日更新されていません">⏱${fresh.stale_days}</span>` : ""}${
+        lagging ? `<span style="color:var(--warning);font-weight:400;font-size:11px" title="金利が${fresh.lag_bd ?? fresh.stale_days}営業日分まだ届いていません（暫定）">⏱${fresh.lag_bd ?? fresh.stale_days}</span>` : ""}${
         view ? `<span class="cmark ${view}">${view === "up" ? "▲" : "▼"}</span>` : ""}</div>
       <div class="bar-track"><div class="bar-axis"></div>
         <div class="bar-fill ${side}" style="${style}background:${info.score >= 0 ? "var(--pos)" : "var(--neg)"}"></div></div>
@@ -482,15 +625,19 @@ function render(data, narrative) {
     </div>`);
   }
   const hasProxy = CCY.some(c => s.currencies[c].rate.proxy);
-  out.push(`</div>${hasProxy ? '<p class="note" style="margin:12px 0 0">* 代用ソースを使っている通貨です</p>' : ""}</div>
+  const anyLag = CCY.some(c => ((s.rate_freshness || {})[c] || {}).lag_bd >= LAG_PROVISIONAL);
+  out.push(`</div>${hasProxy ? '<p class="note" style="margin:12px 0 0">* 代用ソースを使っている通貨です</p>' : ""}${
+      anyLag ? `<p class="note" style="margin:12px 0 0">⏱N は金利が N 営業日分まだ届いていない通貨です。その通貨の金利柱は暫定で、観測が届くと書き換わります（豪10年は週1回の更新）。</p>` : ""}</div>
     <div class="hidden scroll-x" id="tbl-ccy"><table class="data">
       <thead><tr><th>通貨</th><th>スコア</th><th>前日比</th><th>前週比</th>
-        <th>金利</th><th>リスク</th><th>固有</th><th>参照金利</th><th>20日変化</th></tr></thead>
+        <th>金利</th><th>リスク</th><th>固有</th><th>参照金利</th><th>20日変化</th><th>金利の遅れ</th></tr></thead>
       <tbody>${order.map(c => {
         const i = s.currencies[c];
+        const lag = ((s.rate_freshness || {})[c] || {}).lag_bd;
         return `<tr><td>${c}</td><td>${fmt(i.score)}</td><td>${fmt(i.d1)}</td><td>${fmt(i.d5)}</td>
           <td>${fmt(i.pillars.rates)}</td><td>${fmt(i.pillars.risk)}</td><td>${fmt(i.pillars.idio)}</td>
-          <td>${i.rate.label} ${abs(i.rate.value, 3)}%</td><td>${fmt(i.rate.d20, 0)}bp</td></tr>`;
+          <td>${i.rate.label} ${abs(i.rate.value, 3)}%</td><td>${fmt(i.rate.d20, 0)}bp</td>
+          <td>${lag == null ? "—" : lag + "営業日"}</td></tr>`;
       }).join("")}</tbody></table></div>
   </section>`);
 
@@ -499,8 +646,45 @@ function render(data, narrative) {
     Math.abs(s.pairs[b].score) - Math.abs(s.pairs[a].score));
   out.push(`<section>
     <h2>ペア方向性</h2>
-    <p class="note">スコア差の絶対値が大きい順。±30未満は「シグナルなし」として中立に倒しています。カード下部の数値は柱ごとの「基軸通貨 − 決済通貨」なので、通貨単体のスコア（±100）より広い範囲を取ります。</p>
+    <p class="note">スコア差の絶対値が大きい順。±30未満は「シグナルなし」として中立に倒しています。カード下部の数値は柱ごとの「基軸通貨 − 決済通貨」なので、通貨単体のスコア（±100）より広い範囲を取ります。
+      最下段は、実際に画面に出した判定の実績・金利の到着遅れによる「暫定」・金利差がこのペアに効いているかです。
+      判定は方向を当てる優位性が確認されたものではありません（「この指標の読み方」の成績欄を参照）。</p>
     <div class="pair-grid">`);
+  const pv = publishedVersions(s);
+  // 現行の版の発表が60日に満たない間は、1つ前の版の実績を「参考」として出す
+  const usePub = pv.cur && pv.cur.days >= 60 ? { st: pv.cur, ref: false } : (pv.ref ? { st: pv.ref, ref: true } : null);
+  function pairMetaHtml(name, p, usePub) {
+    const rows = [];
+    // 1) 実際に画面に出した判定の実績（局面単位の生の回数。件数が少ないので % にしない）
+    const bp = usePub && usePub.st.by_pair ? usePub.st.by_pair[name] : null;
+    if (bp) {
+      const h5 = bp.h5 || [0, 0], h10 = bp.h10 || [0, 0];
+      rows.push(`<div><span class="tag">${usePub.ref ? "実績（前の計算式・参考）" : "実績"}</span>${
+        h5[1] ? `${h5[1]}局面中 ${h5[0]}回当たり（翌5日）／ ${h10[1]}局面中 ${h10[0]}回（翌10日）`
+              : "まだ結果の出た判定がありません"}</div>`);
+    }
+    // 2) 金利の到着遅れによる暫定
+    const fr = s.rate_freshness || {};
+    const lags = [p.base, p.quote].map(c => ({ c, lag: (fr[c] || {}).lag_bd }))
+      .filter(x => x.lag != null && x.lag >= LAG_PROVISIONAL);
+    if (lags.length) {
+      const f = flipSummary(s.revisions, name);
+      rows.push(`<div><span class="tag warn">暫定</span>${lags.map(x => `${x.c}の金利が${x.lag}営業日分未着`).join("、")}。
+        ${f ? flipText(f) + "。" : ""}</div>`);
+    }
+    // 3) 金利差がこのペアに効いているか（表示のみ。スコアには入れていない）
+    const rl = p.rate_link;
+    if (rl && RATE_LINK[rl.state]) {
+      const [label, desc] = RATE_LINK[rl.state];
+      const corrs = (rl.corrs || []).map((c, i) =>
+        `${rl.specs[i][0]}日変化・${rl.specs[i][1]}日窓 <b>${c == null ? "—" : fmt(c, 2)}</b>`).join("<br>");
+      const tipHtml = `<b>${name}</b> 金利差の変化と為替の変化の相関<br>${corrs}<br><br>${desc}<br>
+        <span style="color:var(--text-muted)">4通りすべて +0.2 以上で「効いている」、すべて絶対値 0.15 未満で「効いていない」</span>`;
+      rows.push(`<div data-tip="${encodeURIComponent(tipHtml)}"><span class="tag${rl.state === "off" || rl.state === "inverse" ? " warn" : ""}">${label}</span>${
+        rl.state === "off" ? "金利柱の寄与は割り引いて読む" : rl.state === "inverse" ? "金利柱が逆に働いている可能性" : ""}</div>`);
+    }
+    return rows.length ? `<div class="pair-meta">${rows.join("")}</div>` : "";
+  }
   for (const name of pairOrder) {
     const p = s.pairs[name];
     const neutral = p.bias === 0;
@@ -525,21 +709,20 @@ function render(data, narrative) {
           <span>金利差 ${fmt(p.rate_diff, 2)}%</span><b style="color:var(--text-muted)">${fmt(p.rate_diff_d20, 0)}bp / 20日</b></div>
       </div>
       ${p.proxy_rate ? '<div class="pair-flag">* 代用ソースの金利を含むペアです</div>' : ""}
+      ${pairMetaHtml(name, p, usePub)}
     </div>`);
   }
   out.push(`</div></section>`);
 
   /* ===== 柱別ヒートマップ ===== */
   const pillars = Object.keys(s.pillar_weights);
-  const future = [["inflation", "インフレ"], ["growth", "景気・雇用"]];
+  const pillarTotal = pillars.reduce((a, p) => a + s.pillar_weights[p], 0) || 1;
   out.push(`<section>
     <h2>柱別スコア</h2>
-    <p class="note">行が通貨、列が柱。数値は6通貨平均をゼロに揃えた相対値。
-      点線の列は Phase 2 で追加予定です。</p>
+    <p class="note">行が通貨、列が柱。数値は6通貨平均をゼロに揃えた相対値。列見出しの%は合計スコアでの重みです。</p>
     <div class="card scroll-x"><table class="grid">
       <thead><tr><th class="row-h"></th>
-        ${pillars.map(p => `<th>${s.pillar_labels[p]}<br><span style="color:var(--text-muted);font-weight:400">${Math.round(s.pillar_weights[p] * 100)}%</span></th>`).join("")}
-        ${future.map(([k, l]) => `<th style="color:var(--text-muted)">${l}<br><span style="font-weight:400">${Math.round((k === "inflation" ? 0.12 : 0.15) * 100)}%</span></th>`).join("")}
+        ${pillars.map(p => `<th>${s.pillar_labels[p]}<br><span style="color:var(--text-muted);font-weight:400">${Math.round(s.pillar_weights[p] / pillarTotal * 100)}%</span></th>`).join("")}
         <th>合計</th></tr></thead>
       <tbody>${order.map(c => {
         const i = s.currencies[c];
@@ -549,7 +732,6 @@ function render(data, narrative) {
           return `<td data-tip="${encodeURIComponent(t)}" style="background:${washColor(v, 70)}">${fmt(v, 0)}</td>`;
         }).join("");
         return `<tr><th class="row-h">${c}</th>${cells}
-          ${future.map(() => '<td class="na">Phase 2</td>').join("")}
           <td style="background:${washColor(i.score, maxAbs)};font-weight:600">${fmt(i.score, 0)}</td></tr>`;
       }).join("")}</tbody>
     </table></div>
@@ -626,6 +808,7 @@ function render(data, narrative) {
   </section>`);
 
   $("#app").innerHTML = out.join("");
+  $("#track-record").innerHTML = trackRecordHtml(s);
 
   /* ツールチップと表トグルを配線 */
   document.querySelectorAll("[data-tip]").forEach(el =>
@@ -663,7 +846,7 @@ function render(data, narrative) {
     try {
       const nr = await fetch("narrative.json?t=" + Date.now());
       if (nr.ok) narrative = await nr.json();
-    } catch (_) { /* Phase 3 まで存在しなくてよい */ }
+    } catch (_) { /* narrative.json は無くても表示できる */ }
     render(data, narrative);
   } catch (err) {
     $("#app").innerHTML = `<p class="loading err">${err.message}</p>

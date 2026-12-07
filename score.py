@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as dt
 import json
 import math
@@ -130,6 +131,13 @@ def demean_across(matrix: dict) -> dict:
     stacked = np.vstack([matrix[k] for k in keys])
     mean = np.nanmean(stacked, axis=0)
     return {k: matrix[k] - mean for k in keys}
+
+
+def business_days_after(calendar: list, start, end: str):
+    """calendar 上で start より後かつ end 以前にある営業日の数。start が無ければ None。"""
+    if not start:
+        return None
+    return max(0, bisect.bisect_right(calendar, end) - bisect.bisect_right(calendar, start))
 
 
 def nan_safe(value, default=0.0):
@@ -313,6 +321,41 @@ def pillar_idio(series: dict, fx: dict, calendar: list) -> tuple[dict, dict]:
 # 統合
 # ---------------------------------------------------------------------------
 
+# 金利の効き具合を測る4通りの設定（変化の日数, 相関の窓）。1つの設定だけで判定すると
+# 窓の取り方で符号が変わるので、4通りすべてがそろったときだけ「効いている」等と言う。
+RATE_LINK_SPECS = ((5, 120), (5, 250), (10, 120), (20, 250))
+
+
+def rate_link(rate_diff: np.ndarray, price: np.ndarray) -> dict:
+    """ペアの「金利差の変化」と「為替の変化」の相関。表示専用でスコアには入れない。
+
+    金利柱は「金利差が開けば通貨高」を全ペアに同じ符号で当てはめているが、2026-12 時点で
+    円絡みの3ペアはこの関係がほぼゼロ（USDJPY +0.03〜+0.12）、EURUSD・AUDUSD・USDCHF は
+    +0.3〜+0.7 と、ペアによって効き方が大きく違う。関係が今も効いているかを画面に出す。
+    """
+    corrs = []
+    for n, w in RATE_LINK_SPECS:
+        x = diff_n(rate_diff, n)[-w:]
+        y = pct_change_n(price, n)[-w:]
+        mask = ~(np.isnan(x) | np.isnan(y))
+        if mask.sum() < MIN_SAMPLES or np.std(x[mask]) < 1e-12 or np.std(y[mask]) < 1e-12:
+            corrs.append(None)
+            continue
+        corrs.append(round(float(np.corrcoef(x[mask], y[mask])[0, 1]), 2))
+    valid = [c for c in corrs if c is not None]
+    if len(valid) < len(corrs):
+        state = "unknown"
+    elif all(c >= 0.2 for c in valid):
+        state = "working"     # 金利差どおりに動いている
+    elif all(c <= -0.2 for c in valid):
+        state = "inverse"     # 金利差と逆に動いている
+    elif all(abs(c) < 0.15 for c in valid):
+        state = "off"         # 金利差と関係なく動いている
+    else:
+        state = "mixed"       # 設定によって結果が割れる
+    return {"corrs": corrs, "specs": [list(s) for s in RATE_LINK_SPECS], "state": state}
+
+
 def combine(pillars: dict) -> np.ndarray:
     weights = {p: config.PILLAR_WEIGHTS_FULL[p] for p in config.PHASE1_PILLARS}
     total = sum(weights.values())
@@ -445,6 +488,7 @@ def compute(data: dict) -> dict:
             "drivers": [{"pillar": p, "label": config.PILLAR_LABELS[p], "contrib": round(v, 1)}
                         for p, v in drivers],
             "proxy_rate": config.RATE_SOURCES[base]["proxy"] or config.RATE_SOURCES[quote]["proxy"],
+            "rate_link": rate_link(rate_diff, fx[name]),
         }
 
     # --- 履歴（矢印・チャート用） ---
@@ -458,17 +502,32 @@ def compute(data: dict) -> dict:
     # 金利系列は数日遅れて届くため、carry-forward した値の上を d5/d20/d60 の窓が
     # 滑る。その結果、既に発表した日付のスコアが後から書き換わる。黙って起きると
     # 「あの日の見立て」が何に対する見立てだったのか追えなくなるので、差分を出す。
-    snapshots = data.get("score_snapshots", {})
-    revisions = {}
-    for i, date in enumerate(tail):
-        snap = snapshots.get(date)
-        if not snap:
+    # 比べるのは現行の版（同じ計算式）で発表した日だけ。別の版と比べると計算式の違いまで
+    # 「改定」に数えてしまう（2026-12 まで画面に出ていた「最大53.7点」はこれが混ざっていた）。
+    # 基準日から REVISION_SETTLE_DAYS 営業日より前の日だけを「確定済み」として集計する。
+    published = data.get("published") or {}
+    settled_until = calendar[max(0, last - REVISION_SETTLE_DAYS)]
+    idx_of = {d: i for i, d in enumerate(calendar)}
+    revisions, flips, abs_by_ccy = {}, {p: [0, 0] for p in config.PAIR_NAMES}, \
+        {c: [] for c in config.CURRENCIES}
+    for date in sorted(published):
+        e = published[date]
+        if e.get("v") != config.MODEL_VERSION or date > settled_until or date not in idx_of:
             continue
-        deltas = {c: round(nan_safe(totals[c][offset + i]) - snap[c], 1)
-                  for c in config.CURRENCIES if c in snap}
-        if deltas and any(abs(v) >= 0.1 for v in deltas.values()):
+        i = idx_of[date]
+        deltas = {c: round(nan_safe(totals[c][i]) - e["s"][c], 1)
+                  for c in config.CURRENCIES if c in e.get("s", {})}
+        for c, v in deltas.items():
+            abs_by_ccy[c].append(abs(v))
+        for p, b, q in config.PAIRS:
+            if p in e.get("b", {}):
+                flips[p][1] += 1
+                flips[p][0] += int(bias_from_score(nan_safe(totals[b][i]) - nan_safe(totals[q][i]))
+                                   != e["b"][p])
+        if date >= tail[0] and deltas and any(abs(v) >= 0.1 for v in deltas.values()):
             revisions[date] = deltas
     revised_max = max((abs(v) for d in revisions.values() for v in d.values()), default=0.0)
+    settled_days = max((f[1] for f in flips.values()), default=0)
 
     regime_now = nan_safe(regime[last])
     if regime_now >= 0.35:
@@ -501,6 +560,13 @@ def compute(data: dict) -> dict:
         # スコアは「観測ゼロで窓だけ動いた」結果である可能性がある。
         "rate_freshness": {
             ccy: {
+                # 基準日までに金利の観測が来ていない営業日数。3以上なら、その通貨の金利柱は
+                # 後から届く観測で書き換わる「暫定」の値（豪10年は週1回更新で木曜に6〜7日遅れる）
+                "lag_bd": business_days_after(
+                    calendar,
+                    (data.get("sources", {}).get(config.RATE_SOURCES[ccy]["key"], {})
+                     .get("last_date")),
+                    calendar[last]),
                 "last_date": (data.get("sources", {})
                               .get(config.RATE_SOURCES[ccy]["key"], {}).get("last_date")),
                 "stale_days": (data.get("sources", {})
@@ -510,8 +576,18 @@ def compute(data: dict) -> dict:
             }
             for ccy in config.CURRENCIES
         },
-        "revisions": {"by_date": revisions, "dates": len(revisions),
-                      "max_abs": round(revised_max, 1)},
+        "revisions": {
+            "version": config.MODEL_VERSION,
+            "settled_days": settled_days,
+            "by_date": revisions, "dates": len(revisions),
+            "max_abs": round(revised_max, 1),
+            # ペアごとに「発表後に判定が変わった割合」[変わった日数, 確定済みの発表日数]
+            "by_pair_flip": flips,
+            "by_ccy_median": {c: (round(float(np.median(v)), 1) if v else None)
+                              for c, v in abs_by_ccy.items()},
+            # 現行の版の確定済みデータが溜まるまでの参考値（前の版の実測。config 参照）
+            "reference": config.REVISION_REFERENCE,
+        },
         "_internal": {"calendar": calendar, "totals": {c: totals[c].tolist() for c in config.CURRENCIES},
                       "fx": {p: fx[p].tolist() for p in config.PAIR_NAMES},
                       # --backtest 用。柱を個別に評価できないと、重みが直感のままになる。
@@ -536,10 +612,12 @@ def forward_return(price: np.ndarray, horizon: int) -> np.ndarray:
 
 
 def pair_hit_rate(totals: dict, fx: dict, horizon: int, threshold: float,
-                  lo: int = 0, hi: int | None = None) -> tuple[int, int]:
-    """全ペア合算の的中数と件数。lo/hi でカレンダーの窓を切る。"""
+                  lo: int = 0, hi: int | None = None, pairs=None) -> tuple[int, int]:
+    """ペア合算の的中数と件数。lo/hi でカレンダーの窓を切り、pairs でペアを絞る。"""
     hits = total = 0
     for pair, base, quote in config.PAIRS:
+        if pairs is not None and pair not in pairs:
+            continue
         score = totals[base] - totals[quote]
         fwd = forward_return(fx[pair], horizon)
         mask = ~np.isnan(fwd) & ~np.isnan(score) & (np.abs(score) >= threshold)
@@ -565,40 +643,126 @@ def combine_weighted(pillars: dict, weights: dict) -> dict:
     return demean_across(out)
 
 
-def backtest_windows(totals: dict, fx: dict, calendar: list, horizons, recent: int = 120) -> None:
-    """全期間の平均は、直近の劣化を覆い隠す。窓を割って出す。"""
-    n = len(calendar)
-    split = max(0, n - recent)
-    print(f"\n窓別の的中率（|スコア差|>={config.BIAS_MILD}、全ペア合算）— 劣化の検知用")
-    print(f"{'窓':<22}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}", end="")
-    print()
-    windows = [("全期間", 0, None),
-               (f"直近{recent}営業日", split, None),
-               (f"それ以前({split}営業日)", 0, split)]
-    for label, lo, hi in windows:
-        if lo >= (hi if hi is not None else n):
-            continue
-        print(f"{label:<22}", end="")
-        for h in horizons:
-            hits, total = pair_hit_rate(totals, fx, h, config.BIAS_MILD, lo, hi)
-            pct = hits / total * 100 if total else float("nan")
-            print(f"{pct:>13.1f}%{total:>8}", end="")
-        print()
+# 発表から何営業日たてば「確定済み」とみなして改定を数えるか。金利の遅れは最大で
+# 豪10年の6〜7営業日なので、それを超える8営業日とする。
+REVISION_SETTLE_DAYS = 8
 
-    block = 60
-    h0 = horizons[0]
-    print(f"\n{block}営業日ブロックごとの推移（翌{h0}営業日、|スコア差|>={config.BIAS_MILD}）")
-    # 末尾に揃える。直近ブロックが切り落とされると、劣化の検知という目的を果たさない。
+# 成績の集計で使う閾値のはしごと保有期間
+THRESHOLD_LADDER = (0, 15, 30, 45, 60)
+TR_HORIZONS = (5, 10)
+# 発表時の記録の保持日数と、損益で引く往復コスト（pip）
+PUBLISHED_KEEP = 800
+PIP_COST_ROUND_TRIP = 1.5
+
+
+def hit_pct(hits_total) -> float | None:
+    hits, total = hits_total
+    return round(hits / total * 100, 1) if total else None
+
+
+def track_record_recomputed(result: dict, recent: int = 120, block: int = 60) -> dict:
+    """確定データでの再計算による成績。print せず dict で返す（data.json に保存して画面に出す）。
+
+    後から届いた金利も使って過去のスコアを計算し直しているので、実際に画面に出た判定
+    （published）の成績より有利な参考値になる。値はすべて [的中数, 件数]。
+    全期間の平均は直近の劣化を覆い隠すので、窓と60日ブロックに割った値も持つ。
+    """
+    internal = result["_internal"]
+    calendar = internal["calendar"]
+    totals = {c: np.array(v) for c, v in internal["totals"].items()}
+    fx = {p: np.array(v) for p, v in internal["fx"].items()}
+    n = len(calendar)
+    mild = config.BIAS_MILD
+
+    def hits(threshold, lo=0, hi=None, pairs=None):
+        return {f"h{h}": list(pair_hit_rate(totals, fx, h, threshold, lo, hi, pairs))
+                for h in TR_HORIZONS}
+
+    ladder = [{"threshold": t, **hits(t)} for t in THRESHOLD_LADDER]
+    # 閾値を上げるほど的中率が上がっているか。中立ゾーンを広く取った当初の根拠だった性質で、
+    # 成り立たなくなったら画面とバックテストの説明を自動で切り替える。
+    monotonic = all(
+        hit_pct(a[k]) is not None and hit_pct(b[k]) is not None and hit_pct(b[k]) >= hit_pct(a[k])
+        for k in (f"h{h}" for h in TR_HORIZONS)
+        for a, b in zip(ladder, ladder[1:]))
+
+    split = max(0, n - recent)
+    h0 = TR_HORIZONS[0]
+    blocks = []
+    # 末尾に揃える。直近ブロックが切り落とされると劣化の検知という目的を果たさない。
     for start in range(n % block, n - block + 1, block):
-        hits, total = pair_hit_rate(totals, fx, h0, config.BIAS_MILD, start, start + block)
-        if not total:
-            continue
-        pct = hits / total * 100
-        bar = "#" * int(round(pct / 5))
-        print(f"  {calendar[start]} 〜 {calendar[start + block - 1]}  "
-              f"{pct:>5.1f}%  (n={total:>3})  {bar}")
+        hh, tt = pair_hit_rate(totals, fx, h0, mild, start, start + block)
+        if tt:
+            blocks.append({"from": calendar[start], "to": calendar[start + block - 1],
+                           f"h{h0}": [hh, tt]})
+    return {
+        "basis": "recomputed",
+        "period": [calendar[0], calendar[-1]],
+        "days": n,
+        "threshold": mild,
+        "overall": hits(mild),
+        "by_pair": {p: hits(mild, pairs=[p]) for p in config.PAIR_NAMES},
+        "ladder": ladder,
+        "monotonic": monotonic,
+        "windows": {
+            "recent": {"days": n - split, **hits(mild, split)},
+            "before": {"days": split, **hits(mild, 0, split)},
+        },
+        "blocks": blocks,
+    }
+
+
+def _cells(row: dict) -> str:
+    out = ""
+    for h in TR_HORIZONS:
+        ht = row[f"h{h}"]
+        pct = hit_pct(ht)
+        out += (f"{pct:>13.1f}%" if pct is not None else f"{'-':>14}") + f"{ht[1]:>8}"
+    return out
+
+
+def _head(label: str, width: int) -> str:
+    return f"{label:<{width}}" + "".join(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}" for h in TR_HORIZONS)
+
+
+def print_recomputed(tr: dict) -> None:
+    """track_record_recomputed() の表示。"""
+    mild = tr["threshold"]
+    print(f"確定データでの再計算（本番より有利な参考値）  期間: {tr['period'][0]} 〜 "
+          f"{tr['period'][1]}  ({tr['days']}営業日)")
+    print("※ 後から届いた金利も使って過去のスコアを計算し直した成績です。"
+          "実際に画面に出た判定の成績ではありません\n")
+    print(_head("ペア", 14))
+    for pair, row in tr["by_pair"].items():
+        print(f"{pair:<14}" + _cells(row))
+    print(f"{'全体':<14}" + _cells(tr["overall"]))
+
+    print("\n閾値ごとの的中率（全ペア合算）")
+    print(_head("閾値", 20))
+    for row in tr["ladder"]:
+        t = row["threshold"]
+        name = ("閾値なし" if t == 0 else f"|スコア差|>={t}") + ("  ←現行" if t == mild else "")
+        print(f"{name:<20}" + _cells(row))
+    print(f"\n※ 上の表とペア別の表は |スコア差| < {mild} の中立ゾーンを判定から除外しています")
+    if tr["monotonic"]:
+        print("※ 閾値を上げるほど的中率が上がっています（中立ゾーンを広く取る根拠と整合）")
+    else:
+        print("※ 閾値を上げても的中率は上がっていません。強さと的中率の関係は確認できません"
+              "（中立ゾーン ±30 は2026年8月の較正値のまま据え置き）")
+
+    w = tr["windows"]
+    print(f"\n窓別の的中率（|スコア差|>={mild}、全ペア合算）— 劣化の検知用")
+    print(_head("窓", 24))
+    print(f"{'全期間':<24}" + _cells(tr["overall"]))
+    print(f"{'直近' + str(w['recent']['days']) + '営業日':<24}" + _cells(w["recent"]))
+    print(f"{'それ以前(' + str(w['before']['days']) + '営業日)':<24}" + _cells(w["before"]))
+
+    h0 = TR_HORIZONS[0]
+    print(f"\n60営業日ブロックごとの推移（翌{h0}営業日、|スコア差|>={mild}）")
+    for b in tr["blocks"]:
+        hh, tt = b[f"h{h0}"]
+        pct = hh / tt * 100
+        print(f"  {b['from']} 〜 {b['to']}  {pct:>5.1f}%  (n={tt:>3})  {'#' * int(round(pct / 5))}")
 
 
 def backtest_pillars(pillars: dict, indices: dict, totals: dict, horizons=(5, 10, 20)) -> None:
@@ -669,96 +833,209 @@ def backtest_weights(pillars: dict, fx: dict, horizons) -> None:
     print("※ 差が数pt程度なら、この標本では優劣は判定できません。重みは据え置きが既定です")
 
 
-def backtest(result: dict, horizons=(5, 10)) -> None:
+def _sign(x) -> int:
+    x = float(x)
+    return int(x > 0) - int(x < 0)
+
+
+def _pnl_stats(rets: list, years: float) -> dict | None:
+    """発表ごとの区間リターンから年率・シャープ・t値・最大DDを出す。"""
+    if len(rets) < 2 or years <= 0:
+        return None
+    r = np.array(rets)
+    sd = float(r.std(ddof=1))
+    equity = np.cumprod(1.0 + r)
+    peak = np.maximum.accumulate(np.concatenate([[1.0], equity]))[1:]
+    per_year = len(r) / years
+    return {
+        "periods": len(r),
+        "total": round(float(equity[-1] - 1.0) * 100, 2),
+        "annual": round(float(equity[-1] ** (1.0 / years) - 1.0) * 100, 2),
+        "sharpe": round(float(r.mean() / sd * math.sqrt(per_year)), 2) if sd > 0 else None,
+        "t": round(float(r.mean() / sd * math.sqrt(len(r))), 2) if sd > 0 else None,
+        "max_dd": round(float((equity / peak - 1.0).min()) * 100, 2),
+    }
+
+
+def published_stats(rows: list, calendar: list, close: dict) -> dict:
+    """1つの版の発表記録の成績。rows は [(日付, 記録)] の日付順。
+
+    - 日次: 中立でない判定ごとに、発表時の為替から h 営業日後の確定終値までの騰落の向きを照合
+    - 局面: 同じペアで同じ向きの判定が発表日ベースで続く一続き。入口の日から計測
+      （日次は前後で重なるので、独立に近い数え方として局面も持つ）
+    - 損益: 発表時の判定どおり各ペア1/7、次の発表時の為替まで保有。往復1.5pip
+    """
+    dates = [d for d, _ in rows]
+    idx = [bisect.bisect_left(calendar, d) for d in dates]  # 休場日なら次の営業日
+    hz = [f"h{h}" for h in TR_HORIZONS]
+
+    def fwd(p, k, h, px):
+        i = idx[k]
+        if not px or i + h >= len(calendar):
+            return None
+        c = close[p][i + h]
+        return None if np.isnan(c) else c / px - 1.0
+
+    daily = {k: [0, 0] for k in hz}
+    by_pair = {p: {"episodes": 0, **{k: [0, 0] for k in hz}} for p in config.PAIR_NAMES}
+    for p in config.PAIR_NAMES:
+        prev = 0
+        for k, (_, e) in enumerate(rows):
+            b = e["b"].get(p, 0)
+            sgn = _sign(b)
+            if sgn:
+                entry = sgn != _sign(prev)
+                if entry:
+                    by_pair[p]["episodes"] += 1
+                for h, key in zip(TR_HORIZONS, hz):
+                    r = fwd(p, k, h, e["px"].get(p))
+                    if r is None:
+                        continue
+                    daily[key][1] += 1
+                    daily[key][0] += int(_sign(r) == sgn)
+                    if entry:
+                        by_pair[p][key][1] += 1
+                        by_pair[p][key][0] += int(_sign(r) == sgn)
+            prev = b
+    episodes = {k: [sum(by_pair[p][k][0] for p in by_pair), sum(by_pair[p][k][1] for p in by_pair)]
+                for k in hz}
+
+    rets, base = [], []
+    pos_prev = {p: 0 for p in config.PAIR_NAMES}
+    for k in range(len(rows) - 1):
+        e0, e1 = rows[k][1], rows[k + 1][1]
+        r = rb = cost = 0.0
+        for p in config.PAIR_NAMES:
+            px0, px1 = e0["px"].get(p), e1["px"].get(p)
+            if not px0 or not px1:
+                continue
+            move = px1 / px0 - 1.0
+            pos = _sign(e0["b"].get(p, 0))
+            pip = 0.01 if p.endswith("JPY") else 0.0001
+            cost += abs(pos - pos_prev[p]) * (PIP_COST_ROUND_TRIP / 2) * pip / px0 / len(config.PAIR_NAMES)
+            r += pos * move / len(config.PAIR_NAMES)
+            rb += move / len(config.PAIR_NAMES)
+            pos_prev[p] = pos
+        rets.append(r - cost)
+        base.append(rb)
+
+    span = bisect.bisect_right(calendar, dates[-1]) - bisect.bisect_left(calendar, dates[0])
+    on_calendar = len(set(dates) & set(calendar))
+    years = max(span - 1, 1) / 252
+    out = {
+        "from": dates[0], "to": dates[-1], "days": len(rows),
+        "missing": max(0, span - on_calendar),
+        "daily": daily, "episodes": episodes, "by_pair": by_pair,
+        "pnl": _pnl_stats(rets, years), "baseline": _pnl_stats(base, years),
+    }
+    out["verdict"] = published_verdict(out)
+    return out
+
+
+def published_verdict(stats: dict) -> str:
+    """事前に固定した判定規則。数字を見てから基準を動かさないために config に置いている。"""
+    if stats["days"] < config.VERDICT_MIN_DAYS:
+        return "insufficient"
+    pnl, base = stats.get("pnl") or {}, stats.get("baseline") or {}
+    t, sh, bsh = pnl.get("t"), pnl.get("sharpe"), base.get("sharpe")
+    if t is not None and t >= config.VERDICT_T and sh is not None and bsh is not None and sh > bsh:
+        return "edge"
+    if t is not None and t <= -config.VERDICT_T:
+        return "adverse"
+    return "none"
+
+
+def track_record_published(published: dict, result: dict) -> dict:
+    """発表時の記録を版ごとに集計する。計算式が違う版の成績は混ぜない。"""
     internal = result["_internal"]
     calendar = internal["calendar"]
-    totals = {c: np.array(v) for c, v in internal["totals"].items()}
-    fx = {p: np.array(v) for p, v in internal["fx"].items()}
+    close = {p: np.array(v, dtype=float) for p, v in internal["fx"].items()}
+    by_version: dict = {}
+    for d in sorted(published):
+        by_version.setdefault(published[d].get("v", 1), []).append((d, published[d]))
+    versions = {str(v): published_stats(rows, calendar, close) for v, rows in by_version.items()}
+    return {"current_version": config.MODEL_VERSION, "versions": versions}
+
+
+VERDICT_TEXT = {
+    "insufficient": "まだ判定できない（発表日数が足りない）",
+    "edge": "優位性あり（事前に決めた基準を満たした）",
+    "adverse": "逆に外れている（t値が −2 以下）",
+    "none": "優位性は確認できない",
+}
+
+
+def print_published(pub: dict) -> None:
+    print("発表時ベースの成績（実際に画面に出た判定）")
+    print(f"判定規則: 発表 {config.VERDICT_MIN_DAYS} 日以上で、t値 ≧ {config.VERDICT_T:g} かつ"
+          "全ペア買い持ちよりシャープが高ければ「優位性あり」\n")
+    cur = str(pub["current_version"])
+    if cur not in pub["versions"]:
+        print(f"版{cur}（現行）: まだ発表の記録がありません")
+    for v in sorted(pub["versions"], key=int, reverse=True):
+        s = pub["versions"][v]
+        tag = "現行" if v == cur else "参考・計算式が違う"
+        print(f"版{v}（{tag}）: {s['from']} 〜 {s['to']}  発表 {s['days']}日（欠測 {s['missing']}日）")
+        for name, key in (("日次", "daily"), ("局面", "episodes")):
+            cells = "  ".join(f"翌{h}日 {s[key][f'h{h}'][0]}/{s[key][f'h{h}'][1]}"
+                              + (f" ({hit_pct(s[key][f'h{h}']):.1f}%)" if s[key][f'h{h}'][1] else "")
+                              for h in TR_HORIZONS)
+            print(f"  {name}  {cells}")
+        pnl, base = s.get("pnl"), s.get("baseline")
+        if pnl and base:
+            print(f"  損益  年率 {pnl['annual']:+.2f}%  シャープ {pnl['sharpe']}  t値 {pnl['t']}  "
+                  f"最大DD {pnl['max_dd']:.2f}%  ／ 全ペア買い持ち 年率 {base['annual']:+.2f}%  "
+                  f"シャープ {base['sharpe']}")
+        print(f"  判定  {VERDICT_TEXT[s['verdict']]}\n")
+
+
+def backtest(result: dict, published: dict | None = None) -> None:
+    if published:
+        print_published(track_record_published(published, result))
+    tr = track_record_recomputed(result)
+    print_recomputed(tr)
+
+    internal = result["_internal"]
     pillars = {name: {c: np.array(v) for c, v in arrs.items()}
                for name, arrs in internal.get("pillars", {}).items()}
     indices = {c: np.array(v) for c, v in internal.get("indices", {}).items()}
-
-    print(f"バックテスト  期間: {calendar[0]} 〜 {calendar[-1]}  ({len(calendar)}営業日)\n")
-    print(f"{'ペア':<10}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日 的中率':>18}{'件数':>8}", end="")
-    print()
-    print("-" * (10 + 26 * len(horizons)))
-
-    overall = {h: [0, 0] for h in horizons}
-    for name, base, quote in config.PAIRS:
-        print(f"{name:<10}", end="")
-        for h in horizons:
-            score = totals[base] - totals[quote]
-            fwd = np.full(len(calendar), np.nan)
-            price = fx[name]
-            if len(price) > h:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    fwd[:-h] = np.where(price[:-h] != 0, price[h:] / price[:-h] - 1.0, np.nan)
-            # 中立ゾーンは判定から除く（シグナルとして出していないため）
-            mask = ~np.isnan(fwd) & ~np.isnan(score) & (np.abs(score) >= config.BIAS_MILD)
-            if mask.sum() == 0:
-                print(f"{'-':>18}{0:>8}", end="")
-                continue
-            hits = int((np.sign(score[mask]) == np.sign(fwd[mask])).sum())
-            total = int(mask.sum())
-            overall[h][0] += hits
-            overall[h][1] += total
-            print(f"{hits / total * 100:>17.1f}%{total:>8}", end="")
-        print()
-
-    print("-" * (10 + 26 * len(horizons)))
-    print(f"{'全体':<10}", end="")
-    for h in horizons:
-        hits, total = overall[h]
-        pct = hits / total * 100 if total else 0.0
-        print(f"{pct:>17.1f}%{total:>8}", end="")
-    print()
-    print("-" * (10 + 26 * len(horizons)))
-    print(f"\n閾値ごとの的中率（全ペア合算）— 閾値の較正根拠")
-    print(f"{'閾値':<14}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}", end="")
-    print()
-    for threshold in (0, 15, 30, 45, 60):
-        name = "閾値なし" if threshold == 0 else f"|スコア差|>={threshold}"
-        mark = "  ←現行" if threshold == config.BIAS_MILD else ""
-        print(f"{name + mark:<14}", end="")
-        for h in horizons:
-            hits = total = 0
-            for pair, base, quote in config.PAIRS:
-                sc = totals[base] - totals[quote]
-                price = fx[pair]
-                fwd = np.full(len(calendar), np.nan)
-                if len(price) > h:
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        fwd[:-h] = np.where(price[:-h] != 0, price[h:] / price[:-h] - 1.0, np.nan)
-                mask = ~np.isnan(fwd) & ~np.isnan(sc) & (np.abs(sc) >= threshold)
-                if mask.sum():
-                    hits += int((np.sign(sc[mask]) == np.sign(fwd[mask])).sum())
-                    total += int(mask.sum())
-            pct = hits / total * 100 if total else 0.0
-            print(f"{pct:>13.1f}%{total:>8}", end="")
-        print()
-
-    print(f"\n※ 上表は |スコア差| < {config.BIAS_MILD} の中立ゾーンを判定から除外しています")
-    print("※ 的中率がスコアの強さと単調に上がることが、中立ゾーンを広く取る根拠です")
-
-    backtest_windows(totals, fx, calendar, horizons)
+    totals = {c: np.array(v) for c, v in internal["totals"].items()}
+    fx = {p: np.array(v) for p, v in internal["fx"].items()}
     if pillars and indices:
         backtest_pillars(pillars, indices, totals)
-        backtest_weights(pillars, fx, horizons)
+        backtest_weights(pillars, fx, TR_HORIZONS)
 
     print("\n※ 日次サンプルは重複が大きく（10日保有なら実質独立は約1/10）、")
     print("   件数の少ない行は統計的に有意とまでは言えません。参考値として扱ってください")
 
 
-def backfill_snapshots(existing: dict) -> dict:
-    """git 履歴の data.json から『発表時スコア』を復元する。
+def published_entry(result: dict) -> dict:
+    """その日に画面に出した値の記録。成績はこれだけで計算できる形にしておく。"""
+    return {
+        "v": config.MODEL_VERSION,
+        "t": result["computed_at"],
+        "s": {c: result["currencies"][c]["score"] for c in config.CURRENCIES},
+        "b": {p: result["pairs"][p]["bias"] for p in config.PAIR_NAMES},
+        "px": {p: result["pairs"][p]["price"] for p in config.PAIR_NAMES},
+        "lag": {c: result["rate_freshness"][c]["lag_bd"] for c in config.CURRENCIES},
+    }
 
-    改定の可視化は本来この先の分から積み上がるが、履歴に発表当時の data.json が
-    そのまま残っているので、過去分はそこから取れる。同じ日付が複数回出てくる場合は
-    最も古いコミット（＝最初に発表した値）を採用する。
+
+def merge_published(published: dict, date: str, entry: dict) -> bool:
+    """同じ日付が複数あれば、先に発表したほう（t が小さいほう）を残す。後から上書きしない。"""
+    cur = published.get(date)
+    if cur is None or entry.get("t", "") < cur.get("t", ""):
+        published[date] = entry
+        return True
+    return False
+
+
+def backfill_published(existing: dict) -> dict:
+    """git 履歴の data.json から発表時の記録を復元する。
+
+    過去の data.json は発表当時のままコミットされているので、画面に出た値をそのまま取れる
+    （2026-12 に確認: 8/31〜12/4 の発表データを現行コードで再計算すると発表値と最大0.05点差で一致）。
+    版は data.json の model_version、無ければ config.MODEL_VERSION_STARTS の日付で決める。
     """
     import subprocess
 
@@ -769,25 +1046,42 @@ def backfill_snapshots(existing: dict) -> dict:
         print(f"git 履歴を読めませんでした: {exc}", file=sys.stderr)
         return existing
 
-    snapshots = dict(existing)
+    published = dict(existing)
     added = 0
-    for sha in reversed(out.stdout.split()):  # 古い順。最初の発表値を優先する
+    for sha in reversed(out.stdout.split()):  # 古い順
         try:
             blob = subprocess.run(["git", "show", f"{sha}:data.json"],
                                   cwd=HERE, capture_output=True, text=True, check=True)
-            scores = json.loads(blob.stdout).get("scores", {})
+            old = json.loads(blob.stdout)
         except (subprocess.CalledProcessError, json.JSONDecodeError, MemoryError):
             continue
-        as_of = scores.get("as_of")
-        currencies = scores.get("currencies") or {}
-        if not as_of or as_of in snapshots:
+        sc = old.get("scores") or {}
+        as_of, pairs, ccys = sc.get("as_of"), sc.get("pairs") or {}, sc.get("currencies") or {}
+        if not as_of or not sc.get("computed_at"):
             continue
-        snap = {c: currencies[c]["score"] for c in config.CURRENCIES if c in currencies}
-        if len(snap) == len(config.CURRENCIES):
-            snapshots[as_of] = snap
-            added += 1
-    print(f"発表時スコアを {added} 日分 git 履歴から復元しました（計 {len(snapshots)} 日）")
-    return snapshots
+        if any(p not in pairs for p in config.PAIR_NAMES) or any(c not in ccys for c in config.CURRENCIES):
+            continue
+        version = old.get("model_version")
+        if version is None:
+            version = max(v for v, d in config.MODEL_VERSION_STARTS.items() if d <= as_of) \
+                if as_of >= min(config.MODEL_VERSION_STARTS.values()) else 1
+        series = old.get("series") or {}
+        cal = sorted(set().union(*[set((series.get(f"fx_{p}") or {}).get("dates", []))
+                                   for p in config.PAIR_NAMES]))
+        srcs = old.get("sources") or {}
+        entry = {
+            "v": version,
+            "t": sc["computed_at"],
+            "s": {c: ccys[c]["score"] for c in config.CURRENCIES},
+            "b": {p: pairs[p]["bias"] for p in config.PAIR_NAMES},
+            "px": {p: pairs[p].get("price") for p in config.PAIR_NAMES},
+            "lag": {c: business_days_after(
+                        cal, (srcs.get(config.RATE_SOURCES[c]["key"]) or {}).get("last_date"), as_of)
+                    for c in config.CURRENCIES},
+        }
+        added += merge_published(published, as_of, entry)
+    print(f"発表時の記録を {added} 日分 git 履歴から復元しました（計 {len(published)} 日）")
+    return published
 
 
 def main() -> int:
@@ -795,7 +1089,7 @@ def main() -> int:
     parser.add_argument("--backtest", action="store_true",
                         help="スコア符号 vs 翌5/10営業日リターンの的中率を表示")
     parser.add_argument("--backfill-snapshots", action="store_true",
-                        help="git 履歴から発表時スコアを復元して data.json に保存する")
+                        help="git 履歴から発表時の記録（published）を復元して data.json に保存する")
     parser.add_argument("--quiet", action="store_true", help="サマリを表示しない")
     args = parser.parse_args()
 
@@ -804,13 +1098,14 @@ def main() -> int:
         return 1
 
     data = load_data()
+    published = dict(data.get("published") or {})
     if args.backfill_snapshots:
-        data["score_snapshots"] = backfill_snapshots(data.get("score_snapshots", {}))
+        published = backfill_published(published)
 
     result = compute(data)
 
     if args.backtest:
-        backtest(result)
+        backtest(result, published)
         return 0
 
     if not args.quiet:
@@ -830,17 +1125,22 @@ def main() -> int:
 
     payload = dict(data)
     scores = dict(result)
+    # 成績は通常実行でも毎回計算して保存する。画面と README の説明に固定の数字を
+    # 書くと、成績が変わっても説明だけが古いまま残る（2026-08〜12 に実際に起きた）。
+    # 画面に出す値をそのまま記録する。同じ日付は最初に発表した値だけを残し、後から上書きしない。
+    # これが無いと「実際に画面に出た判定がどれだけ当たったか」を誰も検証できない。
+    # （旧 score_snapshots は通貨スコアしか持たず判定と為替を復元できないので、更新を止めて残置）
+    merge_published(published, result["as_of"], published_entry(result))
+    for old_date in sorted(published)[:-PUBLISHED_KEEP]:
+        published.pop(old_date)
+    payload["published"] = published
+
+    scores["track_record"] = {
+        "recomputed": track_record_recomputed(result),
+        "published": track_record_published(published, result),
+    }
     scores.pop("_internal", None)
     payload["scores"] = scores
-
-    # 発表時スコアを残す。同じ日付は最初の1回だけ記録し、後から上書きしない。
-    # これが無いと「発表後に何点動いたか」を誰も検証できない。
-    snapshots = dict(data.get("score_snapshots", {}))
-    snapshots.setdefault(result["as_of"],
-                         {c: result["currencies"][c]["score"] for c in config.CURRENCIES})
-    for old_date in sorted(snapshots)[:-200]:
-        snapshots.pop(old_date)
-    payload["score_snapshots"] = snapshots
 
     with open(DATA_PATH, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))

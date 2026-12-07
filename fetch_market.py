@@ -1,4 +1,4 @@
-"""市場データを取得して data.json の series を更新する（Phase 1）.
+"""市場データを取得して data.json の series を更新する.
 
 BOE と財務省は「当月分」しか返さないソースがあるため、data.json 自体を
 履歴キャッシュとして扱い、取得できた分を毎日マージしていく。
@@ -24,8 +24,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_PATH = os.path.join(HERE, "data.json")
 
 
-def _spec(key, label, fetcher, cadence="daily", required=False):
-    return {"key": key, "label": label, "fetch": fetcher, "cadence": cadence, "required": required}
+def _spec(key, label, fetcher, cadence="daily", required=False, replace=False):
+    """replace=True のソースは、取得に成功したら蓄積とマージせずに置き換える。
+    全履歴を毎回返すソースで日付の付け方を直したとき、古い日付のキーを残さないため。"""
+    return {"key": key, "label": label, "fetch": fetcher, "cadence": cadence,
+            "required": required, "replace": replace}
 
 
 def build_specs(previous_series: dict) -> list:
@@ -90,10 +93,12 @@ def build_specs(previous_series: dict) -> list:
               sources.fetch_eia_crude_stocks, cadence="weekly"),
     ]
 
+    # 為替は Yahoo の「終値＝バー開始時点の値」という癖を補正する専用の取得関数を使う
+    # （sources.fetch_yahoo_fx の docstring 参照）。2年分を毎回返すので蓄積とは混ぜない。
     for pair, ticker in config.FX_TICKERS.items():
         specs.append(
             _spec(f"fx_{pair}", f"{pair} (Yahoo)",
-                  lambda t=ticker: sources.fetch_yahoo(t), required=True)
+                  lambda t=ticker: sources.fetch_yahoo_fx(t), required=True, replace=True)
         )
     for ccy, ticker in config.EQUITY_TICKERS.items():
         specs.append(
@@ -143,7 +148,7 @@ def run(dry_run: bool = False) -> dict:
         status = {"label": label, "cadence": spec["cadence"], "required": spec["required"]}
         try:
             fetched = spec["fetch"]()
-            merged = sources.merge_series(old, fetched)
+            merged = dict(fetched) if spec["replace"] else sources.merge_series(old, fetched)
             status.update(ok=True, error=None, fetched=len(fetched), fallback=False)
         except FetchError as exc:
             merged = old
@@ -186,13 +191,23 @@ def run(dry_run: bool = False) -> dict:
     if hard_fail:
         print(f"致命的（前回値もなし）: {', '.join(hard_fail)}")
 
+    # 為替の日付が正しいかの自己点検（Yahoo の仕様変更に気づくため）
+    alignment = sources.fx_alignment_check(series_to_dict(series_out.get("fx_AUDUSD")),
+                                           series_to_dict(series_out.get("eq_USD")))
+    if alignment and not alignment["ok"]:
+        print(f"\n!! 為替の日付がずれている疑い: 同日相関 {alignment['same_day']:+.2f} / "
+              f"為替を1日遅らせた場合 {alignment['if_fx_dates_late']:+.2f} / "
+              f"1日早めた場合 {alignment['if_fx_dates_early']:+.2f}", file=sys.stderr)
+
     payload = dict(previous)
     payload.update(
         generated_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        phase=1,
+        model_version=config.MODEL_VERSION,
         series=series_out,
         sources=health,
+        checks={"fx_alignment": alignment},
     )
+    payload.pop("phase", None)   # 旧キー。Phase 2 は見送ったので段階の表示をやめた
 
     if dry_run:
         print("\n--dry-run のため data.json は書き換えません")
