@@ -176,6 +176,9 @@ serve.py              ローカル確認用サーバ
 validate_narrative.py narrative.json の検査
 data.json             生成物（履歴キャッシュを兼ねる）
 narrative.json        Claude の見立て（/fx-brief が生成）
+narrative_to_md.py    narrative.json → briefs/ の Obsidian 用ノート、FX_ホーム.md に履歴リンク
+FX_ホーム.md          Obsidian 保管庫での入口ノート
+briefs/               見立ての履歴（日付ごとの Markdown）
 .claude/skills/fx-brief/SKILL.md   /fx-brief スキルの定義
 ```
 

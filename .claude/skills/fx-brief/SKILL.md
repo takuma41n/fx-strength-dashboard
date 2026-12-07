@@ -89,15 +89,30 @@ WebSearch / WebFetch で、**機械スコアが拾えない範囲**を調べる�
 - `watch` は**日付順**。今後2週間程度。多くても6件まで
 - 断定を避けた曖昧な書き方はしない。根拠が弱いなら `caveat` に書く
 
-### 5. 検証して公開する
+### 5. 検証して Obsidian 用ノートを書く
 
 ```bash
 python3 validate_narrative.py
-git add narrative.json && git commit -m "chore: update narrative ($(date -u +%Y-%m-%d))" && git push
+python3 narrative_to_md.py
 ```
 
 `validate_narrative.py` が6通貨そろっているか・`view` の値が正しいか・
 基準日が `data.json` と一致しているかを検査する。
+
+このリポジトリは Obsidian 保管庫（`E:\obsidian\obsidian\fx-strength`）の中にある。
+`narrative.json` は毎回上書きされ保管庫からも読めないので、`narrative_to_md.py` で
+`briefs/<as_of>_FX見立て.md` を書き出し、`FX_ホーム.md` の履歴にリンクを足す。
+生成されたノート末尾の `## 出典` に、手順2で実際に使った記事を
+`- [見出し（日付）](URL)` の形で追記する（URL は narrative.json に入っていないため）。
+
+### 6. 公開する
+
+```bash
+git add narrative.json briefs/ FX_ホーム.md
+git commit -m "chore: update narrative ($(date -u +%Y-%m-%d))"
+git push
+```
+
 Pages は main への push で自動的に再デプロイされる。
 
 ## やってはいけないこと
