@@ -107,6 +107,94 @@ def fetch_yahoo(ticker: str, range_: str = "2y") -> dict:
     return out
 
 
+def fetch_yahoo_fx(ticker: str, range_: str = "2y") -> dict:
+    """為替の日足を「その日の引け値」として正しい日付で返す。
+
+    Yahoo の為替日足（JPY=X 等）は株や先物と違い、**終値がバーの開始時点の値**になっている
+    （2026-12 実測: 同じバーの始値と終値の差は中央値0.2bp、前のバーの終値→次の始値は約30bp）。
+    バーはロンドン時間 00:00 に始まるので、バー D の終値は「D-1 営業日の引け」にあたる。
+    FRED の NY 正午レート（DEXJPUS / DEXUSEU）と照合すると、日付 D の正午値はロンドン日付 D の
+    バーの高安の内側に 100% 収まり、終値に最も近いのは1本後のバーだった。
+
+    fetch_yahoo() のように UTC の日付で付けると、夏時間（バー開始 = UTC 23:00 の前日）だけ
+    偶然つじつまが合い、冬時間は1日遅れる。冬の間は AUDUSD と S&P500 の日次相関が同日で −0.10、
+    1日ずらすと +0.60 になっており、リスクβ（リスク柱の土台）がノイズになっていた。
+
+    そこで各バーの値を1本前のバーの日付に付け直す。最後のバーが進行中（ロンドン時刻が
+    00:00:00 でない）なら、その始値を前のバーの日付に、現在値を当日の日付に入れる。
+    """
+    from zoneinfo import ZoneInfo
+
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}"
+        f"?range={range_}&interval=1d"
+    )
+    raw = http_get(url, timeout=45)
+    try:
+        payload = json.loads(raw)
+        result = payload["chart"]["result"][0]
+        tz = ZoneInfo(result.get("meta", {}).get("exchangeTimezoneName") or "Europe/London")
+        quote = result["indicators"]["quote"][0]
+    except Exception as exc:  # noqa: BLE001
+        raise FetchError(f"Yahoo {ticker}: レスポンスを解釈できない ({exc})") from exc
+
+    stamps = result.get("timestamp") or []
+    opens = quote.get("open") or [None] * len(stamps)
+    closes = quote.get("close") or [None] * len(stamps)
+    local = [dt.datetime.fromtimestamp(ts, tz) for ts in stamps]
+
+    out = {}
+    for i in range(1, len(stamps)):
+        live = (local[i].hour, local[i].minute, local[i].second) != (0, 0, 0)
+        start_value = _f(opens[i]) if live else _f(closes[i])
+        if start_value is not None:
+            out[local[i - 1].date().isoformat()] = start_value
+        if live and i == len(stamps) - 1:
+            current = _f(closes[i])
+            if current is not None:
+                out[local[i].date().isoformat()] = current
+    if not out:
+        raise FetchError(f"Yahoo {ticker}: 有効な値が0件")
+    return out
+
+
+def fx_alignment_check(fx: dict, equity: dict, window: int = 120) -> dict | None:
+    """為替と米国株の日次騰落の相関を「同日」と「前後1日ずらし」で比べる。
+
+    リスク通貨（AUD）は米国株と同じ日に動くので、日付が正しければ同日の相関が最大になる。
+    Yahoo の仕様が変わって日付がずれたら、ここで気づけるようにする。
+    """
+    import math
+
+    common = sorted(set(fx) & set(equity))[-(window + 2):]
+    if len(common) < 40:
+        return None
+    rf = [math.log(fx[common[i]] / fx[common[i - 1]]) for i in range(1, len(common))]
+    re_ = [math.log(equity[common[i]] / equity[common[i - 1]]) for i in range(1, len(common))]
+
+    def corr(a, b):
+        n = len(a)
+        ma, mb = sum(a) / n, sum(b) / n
+        cov = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+        va = sum((x - ma) ** 2 for x in a)
+        vb = sum((y - mb) ** 2 for y in b)
+        return cov / math.sqrt(va * vb) if va > 0 and vb > 0 else 0.0
+
+    same = corr(rf, re_)
+    # 為替の動きが株の翌日に現れる＝為替の日付が1日遅れている（2026-12 までの冬時間の不具合）
+    labels_late = corr(rf[1:], re_[:-1])
+    # 為替の動きが株の前日に現れる＝為替の日付が1日早すぎる
+    labels_early = corr(rf[:-1], re_[1:])
+    return {
+        "same_day": round(same, 3),
+        "if_fx_dates_late": round(labels_late, 3),
+        "if_fx_dates_early": round(labels_early, 3),
+        "ok": same >= max(labels_late, labels_early),
+        "window": len(rf),
+        "through": common[-1],
+    }
+
+
 # ---------------------------------------------------------------------------
 # WTI 2番限 — Yahoo は限月コード（CLV26.NYM 等）を個別に配信している
 # ---------------------------------------------------------------------------
