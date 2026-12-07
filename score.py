@@ -536,10 +536,12 @@ def forward_return(price: np.ndarray, horizon: int) -> np.ndarray:
 
 
 def pair_hit_rate(totals: dict, fx: dict, horizon: int, threshold: float,
-                  lo: int = 0, hi: int | None = None) -> tuple[int, int]:
-    """全ペア合算の的中数と件数。lo/hi でカレンダーの窓を切る。"""
+                  lo: int = 0, hi: int | None = None, pairs=None) -> tuple[int, int]:
+    """ペア合算の的中数と件数。lo/hi でカレンダーの窓を切り、pairs でペアを絞る。"""
     hits = total = 0
     for pair, base, quote in config.PAIRS:
+        if pairs is not None and pair not in pairs:
+            continue
         score = totals[base] - totals[quote]
         fwd = forward_return(fx[pair], horizon)
         mask = ~np.isnan(fwd) & ~np.isnan(score) & (np.abs(score) >= threshold)
@@ -565,40 +567,119 @@ def combine_weighted(pillars: dict, weights: dict) -> dict:
     return demean_across(out)
 
 
-def backtest_windows(totals: dict, fx: dict, calendar: list, horizons, recent: int = 120) -> None:
-    """全期間の平均は、直近の劣化を覆い隠す。窓を割って出す。"""
-    n = len(calendar)
-    split = max(0, n - recent)
-    print(f"\n窓別の的中率（|スコア差|>={config.BIAS_MILD}、全ペア合算）— 劣化の検知用")
-    print(f"{'窓':<22}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}", end="")
-    print()
-    windows = [("全期間", 0, None),
-               (f"直近{recent}営業日", split, None),
-               (f"それ以前({split}営業日)", 0, split)]
-    for label, lo, hi in windows:
-        if lo >= (hi if hi is not None else n):
-            continue
-        print(f"{label:<22}", end="")
-        for h in horizons:
-            hits, total = pair_hit_rate(totals, fx, h, config.BIAS_MILD, lo, hi)
-            pct = hits / total * 100 if total else float("nan")
-            print(f"{pct:>13.1f}%{total:>8}", end="")
-        print()
+# 成績の集計で使う閾値のはしごと保有期間
+THRESHOLD_LADDER = (0, 15, 30, 45, 60)
+TR_HORIZONS = (5, 10)
 
-    block = 60
-    h0 = horizons[0]
-    print(f"\n{block}営業日ブロックごとの推移（翌{h0}営業日、|スコア差|>={config.BIAS_MILD}）")
-    # 末尾に揃える。直近ブロックが切り落とされると、劣化の検知という目的を果たさない。
+
+def hit_pct(hits_total) -> float | None:
+    hits, total = hits_total
+    return round(hits / total * 100, 1) if total else None
+
+
+def track_record_recomputed(result: dict, recent: int = 120, block: int = 60) -> dict:
+    """確定データでの再計算による成績。print せず dict で返す（data.json に保存して画面に出す）。
+
+    後から届いた金利も使って過去のスコアを計算し直しているので、実際に画面に出た判定
+    （published）の成績より有利な参考値になる。値はすべて [的中数, 件数]。
+    全期間の平均は直近の劣化を覆い隠すので、窓と60日ブロックに割った値も持つ。
+    """
+    internal = result["_internal"]
+    calendar = internal["calendar"]
+    totals = {c: np.array(v) for c, v in internal["totals"].items()}
+    fx = {p: np.array(v) for p, v in internal["fx"].items()}
+    n = len(calendar)
+    mild = config.BIAS_MILD
+
+    def hits(threshold, lo=0, hi=None, pairs=None):
+        return {f"h{h}": list(pair_hit_rate(totals, fx, h, threshold, lo, hi, pairs))
+                for h in TR_HORIZONS}
+
+    ladder = [{"threshold": t, **hits(t)} for t in THRESHOLD_LADDER]
+    # 閾値を上げるほど的中率が上がっているか。中立ゾーンを広く取った当初の根拠だった性質で、
+    # 成り立たなくなったら画面とバックテストの説明を自動で切り替える。
+    monotonic = all(
+        hit_pct(a[k]) is not None and hit_pct(b[k]) is not None and hit_pct(b[k]) >= hit_pct(a[k])
+        for k in (f"h{h}" for h in TR_HORIZONS)
+        for a, b in zip(ladder, ladder[1:]))
+
+    split = max(0, n - recent)
+    h0 = TR_HORIZONS[0]
+    blocks = []
+    # 末尾に揃える。直近ブロックが切り落とされると劣化の検知という目的を果たさない。
     for start in range(n % block, n - block + 1, block):
-        hits, total = pair_hit_rate(totals, fx, h0, config.BIAS_MILD, start, start + block)
-        if not total:
-            continue
-        pct = hits / total * 100
-        bar = "#" * int(round(pct / 5))
-        print(f"  {calendar[start]} 〜 {calendar[start + block - 1]}  "
-              f"{pct:>5.1f}%  (n={total:>3})  {bar}")
+        hh, tt = pair_hit_rate(totals, fx, h0, mild, start, start + block)
+        if tt:
+            blocks.append({"from": calendar[start], "to": calendar[start + block - 1],
+                           f"h{h0}": [hh, tt]})
+    return {
+        "basis": "recomputed",
+        "period": [calendar[0], calendar[-1]],
+        "days": n,
+        "threshold": mild,
+        "overall": hits(mild),
+        "by_pair": {p: hits(mild, pairs=[p]) for p in config.PAIR_NAMES},
+        "ladder": ladder,
+        "monotonic": monotonic,
+        "windows": {
+            "recent": {"days": n - split, **hits(mild, split)},
+            "before": {"days": split, **hits(mild, 0, split)},
+        },
+        "blocks": blocks,
+    }
+
+
+def _cells(row: dict) -> str:
+    out = ""
+    for h in TR_HORIZONS:
+        ht = row[f"h{h}"]
+        pct = hit_pct(ht)
+        out += (f"{pct:>13.1f}%" if pct is not None else f"{'-':>14}") + f"{ht[1]:>8}"
+    return out
+
+
+def _head(label: str, width: int) -> str:
+    return f"{label:<{width}}" + "".join(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}" for h in TR_HORIZONS)
+
+
+def print_recomputed(tr: dict) -> None:
+    """track_record_recomputed() の表示。"""
+    mild = tr["threshold"]
+    print(f"確定データでの再計算（本番より有利な参考値）  期間: {tr['period'][0]} 〜 "
+          f"{tr['period'][1]}  ({tr['days']}営業日)")
+    print("※ 後から届いた金利も使って過去のスコアを計算し直した成績です。"
+          "実際に画面に出た判定の成績ではありません\n")
+    print(_head("ペア", 14))
+    for pair, row in tr["by_pair"].items():
+        print(f"{pair:<14}" + _cells(row))
+    print(f"{'全体':<14}" + _cells(tr["overall"]))
+
+    print("\n閾値ごとの的中率（全ペア合算）")
+    print(_head("閾値", 20))
+    for row in tr["ladder"]:
+        t = row["threshold"]
+        name = ("閾値なし" if t == 0 else f"|スコア差|>={t}") + ("  ←現行" if t == mild else "")
+        print(f"{name:<20}" + _cells(row))
+    print(f"\n※ 上の表とペア別の表は |スコア差| < {mild} の中立ゾーンを判定から除外しています")
+    if tr["monotonic"]:
+        print("※ 閾値を上げるほど的中率が上がっています（中立ゾーンを広く取る根拠と整合）")
+    else:
+        print("※ 閾値を上げても的中率は上がっていません。強さと的中率の関係は確認できません"
+              "（中立ゾーン ±30 は2026年8月の較正値のまま据え置き）")
+
+    w = tr["windows"]
+    print(f"\n窓別の的中率（|スコア差|>={mild}、全ペア合算）— 劣化の検知用")
+    print(_head("窓", 24))
+    print(f"{'全期間':<24}" + _cells(tr["overall"]))
+    print(f"{'直近' + str(w['recent']['days']) + '営業日':<24}" + _cells(w["recent"]))
+    print(f"{'それ以前(' + str(w['before']['days']) + '営業日)':<24}" + _cells(w["before"]))
+
+    h0 = TR_HORIZONS[0]
+    print(f"\n60営業日ブロックごとの推移（翌{h0}営業日、|スコア差|>={mild}）")
+    for b in tr["blocks"]:
+        hh, tt = b[f"h{h0}"]
+        pct = hh / tt * 100
+        print(f"  {b['from']} 〜 {b['to']}  {pct:>5.1f}%  (n={tt:>3})  {'#' * int(round(pct / 5))}")
 
 
 def backtest_pillars(pillars: dict, indices: dict, totals: dict, horizons=(5, 10, 20)) -> None:
@@ -669,85 +750,19 @@ def backtest_weights(pillars: dict, fx: dict, horizons) -> None:
     print("※ 差が数pt程度なら、この標本では優劣は判定できません。重みは据え置きが既定です")
 
 
-def backtest(result: dict, horizons=(5, 10)) -> None:
+def backtest(result: dict) -> None:
+    tr = track_record_recomputed(result)
+    print_recomputed(tr)
+
     internal = result["_internal"]
-    calendar = internal["calendar"]
-    totals = {c: np.array(v) for c, v in internal["totals"].items()}
-    fx = {p: np.array(v) for p, v in internal["fx"].items()}
     pillars = {name: {c: np.array(v) for c, v in arrs.items()}
                for name, arrs in internal.get("pillars", {}).items()}
     indices = {c: np.array(v) for c, v in internal.get("indices", {}).items()}
-
-    print(f"バックテスト  期間: {calendar[0]} 〜 {calendar[-1]}  ({len(calendar)}営業日)\n")
-    print(f"{'ペア':<10}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日 的中率':>18}{'件数':>8}", end="")
-    print()
-    print("-" * (10 + 26 * len(horizons)))
-
-    overall = {h: [0, 0] for h in horizons}
-    for name, base, quote in config.PAIRS:
-        print(f"{name:<10}", end="")
-        for h in horizons:
-            score = totals[base] - totals[quote]
-            fwd = np.full(len(calendar), np.nan)
-            price = fx[name]
-            if len(price) > h:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    fwd[:-h] = np.where(price[:-h] != 0, price[h:] / price[:-h] - 1.0, np.nan)
-            # 中立ゾーンは判定から除く（シグナルとして出していないため）
-            mask = ~np.isnan(fwd) & ~np.isnan(score) & (np.abs(score) >= config.BIAS_MILD)
-            if mask.sum() == 0:
-                print(f"{'-':>18}{0:>8}", end="")
-                continue
-            hits = int((np.sign(score[mask]) == np.sign(fwd[mask])).sum())
-            total = int(mask.sum())
-            overall[h][0] += hits
-            overall[h][1] += total
-            print(f"{hits / total * 100:>17.1f}%{total:>8}", end="")
-        print()
-
-    print("-" * (10 + 26 * len(horizons)))
-    print(f"{'全体':<10}", end="")
-    for h in horizons:
-        hits, total = overall[h]
-        pct = hits / total * 100 if total else 0.0
-        print(f"{pct:>17.1f}%{total:>8}", end="")
-    print()
-    print("-" * (10 + 26 * len(horizons)))
-    print(f"\n閾値ごとの的中率（全ペア合算）— 閾値の較正根拠")
-    print(f"{'閾値':<14}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}", end="")
-    print()
-    for threshold in (0, 15, 30, 45, 60):
-        name = "閾値なし" if threshold == 0 else f"|スコア差|>={threshold}"
-        mark = "  ←現行" if threshold == config.BIAS_MILD else ""
-        print(f"{name + mark:<14}", end="")
-        for h in horizons:
-            hits = total = 0
-            for pair, base, quote in config.PAIRS:
-                sc = totals[base] - totals[quote]
-                price = fx[pair]
-                fwd = np.full(len(calendar), np.nan)
-                if len(price) > h:
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        fwd[:-h] = np.where(price[:-h] != 0, price[h:] / price[:-h] - 1.0, np.nan)
-                mask = ~np.isnan(fwd) & ~np.isnan(sc) & (np.abs(sc) >= threshold)
-                if mask.sum():
-                    hits += int((np.sign(sc[mask]) == np.sign(fwd[mask])).sum())
-                    total += int(mask.sum())
-            pct = hits / total * 100 if total else 0.0
-            print(f"{pct:>13.1f}%{total:>8}", end="")
-        print()
-
-    print(f"\n※ 上表は |スコア差| < {config.BIAS_MILD} の中立ゾーンを判定から除外しています")
-    print("※ 的中率がスコアの強さと単調に上がることが、中立ゾーンを広く取る根拠です")
-
-    backtest_windows(totals, fx, calendar, horizons)
+    totals = {c: np.array(v) for c, v in internal["totals"].items()}
+    fx = {p: np.array(v) for p, v in internal["fx"].items()}
     if pillars and indices:
         backtest_pillars(pillars, indices, totals)
-        backtest_weights(pillars, fx, horizons)
+        backtest_weights(pillars, fx, TR_HORIZONS)
 
     print("\n※ 日次サンプルは重複が大きく（10日保有なら実質独立は約1/10）、")
     print("   件数の少ない行は統計的に有意とまでは言えません。参考値として扱ってください")
@@ -830,6 +845,9 @@ def main() -> int:
 
     payload = dict(data)
     scores = dict(result)
+    # 成績は通常実行でも毎回計算して保存する。画面と README の説明に固定の数字を
+    # 書くと、成績が変わっても説明だけが古いまま残る（2026-08〜12 に実際に起きた）。
+    scores["track_record"] = {"recomputed": track_record_recomputed(result)}
     scores.pop("_internal", None)
     payload["scores"] = scores
 

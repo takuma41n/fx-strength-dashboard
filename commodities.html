@@ -281,13 +281,8 @@ details table.sign th { color: var(--text-secondary); font-weight: 600; }
     貯まるまでスコアに入りません。欠けた柱のぶんは残りの柱のウェイトを再正規化して算出し、
     カードに「実装ウェイト」として表示します（FXページの実装ウェイト73%と同じ発想です）。</p>
 
-    <h3>中立ゾーンをFXよりさらに広く取っている理由</h3>
-    <p>バックテスト（2025-01〜2026-08）では、翌10営業日の的中率は
-    |スコア| ≧40 で 50.3%、≧50 で 59.2% と、強いシグナルだけが情報を持ちました。
-    一方 20〜30 の帯は 44%台と50%を割り、弱いシグナルは逆効果でした。
-    そのため ±40 未満は「シグナルなし」として中立に倒しています。
-    ただし履歴が400営業日ぶんしかなく高閾値の件数も少ないため、この較正は参考値です。
-    データが溜まり次第 <code>python score_commodities.py --backtest</code> で再較正します。</p>
+    <h3>成績と中立ゾーン（データ更新のたびに自動で計算）</h3>
+    <div id="track-record"><p>読み込み中…</p></div>
 
     <h3>データソース（すべて無料・APIキー不要）</h3>
     <p>金・銀・WTI・ブレント・ドル指数・銅・上海株は Yahoo Finance、
@@ -386,6 +381,26 @@ function seriesJoin(ea, eb, f, n) {
   ea.dates.forEach((d, i) => { if (mb.has(d)) out.push(f(ea.values[i], mb.get(d))); });
   if (out.length < 2) return null;
   return out.slice(-n);
+}
+
+/* 成績の説明文。固定の数字を HTML に書かず、data.json の track_record から毎回組み立てる。 */
+const hitPct = ht => ht && ht[1] ? (ht[0] / ht[1] * 100).toFixed(1) + "%" : "—";
+function trackRecordHtml(c) {
+  const tr = c.track_record;
+  if (!tr) return "<p>成績は次回のデータ更新後に表示されます。</p>";
+  const ladder = tr.ladder.filter(r => r.threshold > 0)
+    .map(r => `≧${r.threshold} で ${hitPct(r.h10)}`).join("、");
+  const sym = Object.entries(tr.by_symbol)
+    .map(([k, v]) => `${k} ${hitPct(v.h10)}（${v.h10[1]}件）`).join("、");
+  return `<p>確定データで過去のスコアを計算し直すと（${tr.period[0]}〜${tr.period[1]}）、
+    中立でない判定（|スコア| ≧${tr.threshold}）の翌10営業日の的中率は <b>${hitPct(tr.overall.h10)}</b>
+    （${tr.overall.h10[1]}件）でした。銘柄別では ${sym}。
+    閾値別に見ると ${ladder} で、${tr.monotonic ? "閾値を上げるほど上がっています。" : "閾値を上げても単調には上がっていません。"}</p>
+    <p><b>この数字だけで方向を当てる優位性があるとは言えません。</b>
+    履歴が約400営業日しかなく、金と銀は強く連動するので実質的な標本は件数よりずっと少なく、
+    特定の局面（2026年5〜6月の金の売り局面など）の当たり外れで大きく動きます。</p>
+    <p>中立ゾーン（±${tr.threshold} 未満）は2026年8月に較正した値で、FX（±30）より広く取っています。
+    計算式を据え置いているのは、後から閾値を動かすと過去の成績と比べられなくなるためです。</p>`;
 }
 
 /* --- レンダリング --- */
@@ -593,6 +608,7 @@ function render(data) {
   </section>`);
 
   $("#app").innerHTML = out.join("");
+  $("#track-record").innerHTML = trackRecordHtml(c);
 
   document.querySelectorAll("[data-tip]").forEach(el =>
     bindTip(el, decodeURIComponent(el.getAttribute("data-tip"))));

@@ -396,7 +396,15 @@ def compute(data: dict) -> dict:
 # バックテスト
 # ---------------------------------------------------------------------------
 
-def backtest(result: dict, horizons=(5, 10)) -> None:
+COMMO_LADDER = (0, 10, 20, 30, 40, 50)
+COMMO_HORIZONS = (5, 10)
+
+
+def track_record(result: dict) -> dict:
+    """確定データでの再計算による成績を dict で返す（data.json に保存して画面に出す）。
+
+    値は [的中数, 件数]。share は閾値を超えた日の割合（%）。
+    """
     internal = result["_internal"]
     calendar = internal["calendar"]
     totals = {s: np.array(v) for s, v in internal["totals"].items()}
@@ -409,69 +417,88 @@ def backtest(result: dict, horizons=(5, 10)) -> None:
                 fwd[:-h] = np.where(p[:-h] != 0, p[h:] / p[:-h] - 1.0, np.nan)
         return fwd
 
-    print(f"コモディティ・バックテスト  期間: {calendar[0]} 〜 {calendar[-1]}"
-          f"  ({len(calendar)}営業日)\n")
-    print(f"{'銘柄':<10}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日 的中率':>18}{'件数':>8}", end="")
-    print()
-    print("-" * (10 + 26 * len(horizons)))
-
-    overall = {h: [0, 0] for h in horizons}
-    for sym in config.COMMODITIES:
-        print(f"{sym:<10}", end="")
-        sc = totals[sym]
-        for h in horizons:
-            fwd = fwd_returns(price[sym], h)
-            mask = (~np.isnan(fwd) & ~np.isnan(sc)
-                    & (np.abs(sc) >= config.COMMO_BIAS_MILD))
-            if mask.sum() == 0:
-                print(f"{'-':>18}{0:>8}", end="")
-                continue
-            hits = int((np.sign(sc[mask]) == np.sign(fwd[mask])).sum())
-            total = int(mask.sum())
-            overall[h][0] += hits
-            overall[h][1] += total
-            print(f"{hits / total * 100:>17.1f}%{total:>8}", end="")
-        print()
-
-    print("-" * (10 + 26 * len(horizons)))
-    print(f"{'全体':<10}", end="")
-    for h in horizons:
-        hits, total = overall[h]
-        pct = hits / total * 100 if total else 0.0
-        print(f"{pct:>17.1f}%{total:>8}", end="")
-    print()
-
-    print(f"\n閾値ごとの的中率と該当日割合（3銘柄合算）— 閾値較正用")
-    print(f"{'閾値':<16}", end="")
-    for h in horizons:
-        print(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}", end="")
-    print(f"{'該当日割合':>12}")
-    n_days = sum(int(np.sum(~np.isnan(totals[s]))) for s in config.COMMODITIES)
-    for threshold in (0, 10, 20, 30, 40, 50):
-        name = "閾値なし" if threshold == 0 else f"|スコア|>={threshold}"
-        mark = "  ←現行" if threshold == config.COMMO_BIAS_MILD else ""
-        print(f"{name + mark:<16}", end="")
-        share_n = 0
-        for h in horizons:
-            hits = total = 0
-            for sym in config.COMMODITIES:
+    def hits(threshold, syms):
+        out = {}
+        for h in COMMO_HORIZONS:
+            hh = tt = 0
+            for sym in syms:
                 sc = totals[sym]
                 fwd = fwd_returns(price[sym], h)
                 mask = ~np.isnan(fwd) & ~np.isnan(sc) & (np.abs(sc) >= threshold)
                 if mask.sum():
-                    hits += int((np.sign(sc[mask]) == np.sign(fwd[mask])).sum())
-                    total += int(mask.sum())
-            pct = hits / total * 100 if total else 0.0
-            print(f"{pct:>13.1f}%{total:>8}", end="")
-        for sym in config.COMMODITIES:
-            sc = totals[sym]
-            share_n += int(np.sum(~np.isnan(sc) & (np.abs(sc) >= threshold)))
-        share = share_n / n_days * 100 if n_days else 0.0
-        print(f"{share:>11.1f}%")
+                    hh += int((np.sign(sc[mask]) == np.sign(fwd[mask])).sum())
+                    tt += int(mask.sum())
+            out[f"h{h}"] = [hh, tt]
+        return out
 
-    print(f"\n※ 銘柄別の表は |スコア| < {config.COMMO_BIAS_MILD} の中立ゾーンを判定から除外しています")
+    mild = config.COMMO_BIAS_MILD
+    n_days = sum(int(np.sum(~np.isnan(totals[s]))) for s in config.COMMODITIES)
+    ladder = []
+    for t in COMMO_LADDER:
+        share_n = sum(int(np.sum(~np.isnan(totals[s]) & (np.abs(totals[s]) >= t)))
+                      for s in config.COMMODITIES)
+        ladder.append({"threshold": t, **hits(t, config.COMMODITIES),
+                       "share": round(share_n / n_days * 100, 1) if n_days else 0.0})
+
+    def pct(ht):
+        return ht[0] / ht[1] if ht[1] else None
+
+    monotonic = all(
+        pct(a[k]) is not None and pct(b[k]) is not None and pct(b[k]) >= pct(a[k])
+        for k in (f"h{h}" for h in COMMO_HORIZONS)
+        for a, b in zip(ladder, ladder[1:]))
+    return {
+        "basis": "recomputed",
+        "period": [calendar[0], calendar[-1]],
+        "days": len(calendar),
+        "threshold": mild,
+        "by_symbol": {s: hits(mild, [s]) for s in config.COMMODITIES},
+        "overall": hits(mild, config.COMMODITIES),
+        "ladder": ladder,
+        "monotonic": monotonic,
+    }
+
+
+def backtest(result: dict) -> None:
+    tr = track_record(result)
+    mild = tr["threshold"]
+
+    def cells(row):
+        s = ""
+        for h in COMMO_HORIZONS:
+            hh, tt = row[f"h{h}"]
+            s += (f"{hh / tt * 100:>17.1f}%" if tt else f"{'-':>18}") + f"{tt:>8}"
+        return s
+
+    print(f"コモディティ・バックテスト（確定データでの再計算、参考値）  期間: {tr['period'][0]} 〜 "
+          f"{tr['period'][1]}  ({tr['days']}営業日)\n")
+    print(f"{'銘柄':<10}" + "".join(f"{'翌' + str(h) + '営業日 的中率':>18}{'件数':>8}"
+                                     for h in COMMO_HORIZONS))
+    print("-" * (10 + 26 * len(COMMO_HORIZONS)))
+    for sym, row in tr["by_symbol"].items():
+        print(f"{sym:<10}" + cells(row))
+    print("-" * (10 + 26 * len(COMMO_HORIZONS)))
+    print(f"{'全体':<10}" + cells(tr["overall"]))
+    print("-" * (10 + 26 * len(COMMO_HORIZONS)))
+
+    print("\n閾値ごとの的中率と該当日割合（3銘柄合算）— 閾値較正用")
+    print(f"{'閾値':<16}" + "".join(f"{'翌' + str(h) + '営業日':>14}{'件数':>8}"
+                                    for h in COMMO_HORIZONS) + f"{'該当日割合':>12}")
+    for row in tr["ladder"]:
+        t = row["threshold"]
+        name = ("閾値なし" if t == 0 else f"|スコア|>={t}") + ("  ←現行" if t == mild else "")
+        line = f"{name:<16}"
+        for h in COMMO_HORIZONS:
+            hh, tt = row[f"h{h}"]
+            line += (f"{hh / tt * 100:>13.1f}%" if tt else f"{'-':>14}") + f"{tt:>8}"
+        print(line + f"{row['share']:>11.1f}%")
+
+    print(f"\n※ 銘柄別の表は |スコア| < {mild} の中立ゾーンを判定から除外しています")
+    if tr["monotonic"]:
+        print("※ 閾値を上げるほど的中率が上がっています（中立ゾーンを広く取る根拠と整合）")
+    else:
+        print("※ 閾値を上げても的中率は単調には上がっていません"
+              "（中立ゾーン ±40 は2026年8月の較正値のまま据え置き）")
     print("※ 該当日割合がほぼ0%なら閾値の下げ、80%超なら上げを検討してください")
     print("※ ターム構造・在庫の柱はデータ蓄積前の期間 NaN のため、履歴の前半は")
     print("   実質的に少ない柱で計算されたスコアです（ウェイト再正規化）")
@@ -517,6 +544,8 @@ def main() -> int:
 
     payload = dict(data)
     commodities = dict(result)
+    # 成績は毎回計算して保存し、画面はそれを表示する（説明に固定の数字を書かない）
+    commodities["track_record"] = track_record(result)
     commodities.pop("_internal", None)
     payload["commodities"] = commodities
     with open(DATA_PATH, "w", encoding="utf-8") as fh:
