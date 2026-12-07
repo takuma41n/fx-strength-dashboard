@@ -423,14 +423,50 @@ function alertsHtml(data) {
 /* 成績の説明文。固定の数字を HTML に書くと成績が変わっても説明だけ古いまま残るので
    （2026-08〜12 に実際に起きた）、data.json の track_record から毎回組み立てる。 */
 const hitPct = ht => ht && ht[1] ? (ht[0] / ht[1] * 100).toFixed(1) + "%" : "—";
+/* 当たり回数が「表が出る確率1/2のコイン」で出る範囲か（正規近似で |z| < 2）。 */
+const withinChance = ht => !ht || !ht[1] || Math.abs(ht[0] - ht[1] / 2) / Math.sqrt(ht[1] / 4) < 2;
+const VERDICT = {
+  insufficient: "まだ判定できません（発表日数が足りません）",
+  edge: "事前に決めた基準を満たしました（優位性あり）",
+  adverse: "逆方向に外れています（t値 −2 以下）",
+  none: "優位性は確認できません",
+};
+/* 発表時の記録のうち、現行の版と、件数が少ない間に参考として並べる直前の版 */
+function publishedVersions(s) {
+  const pub = (s.track_record || {}).published;
+  if (!pub || !pub.versions) return { cur: null, ref: null, curV: null, refV: null };
+  const curV = String(pub.current_version);
+  const cur = pub.versions[curV] || null;
+  const older = Object.keys(pub.versions).filter(v => Number(v) < Number(curV)).sort((a, b) => b - a);
+  const refV = older.length ? older[0] : null;
+  return { cur, ref: refV ? pub.versions[refV] : null, curV, refV };
+}
+function publishedHtml(s) {
+  const { cur, ref, curV, refV } = publishedVersions(s);
+  if (!cur && !ref) return "";
+  const line = (st) => `局面単位（同じ向きの判定が続いた一続きを1回と数える）で、
+    翌5営業日 <b>${st.episodes.h5[0]}/${st.episodes.h5[1]}回</b>、翌10営業日 <b>${st.episodes.h10[0]}/${st.episodes.h10[1]}回</b>
+    当たり${withinChance(st.episodes.h5) && withinChance(st.episodes.h10) ? "（コインを投げても出る範囲）" : ""}`;
+  let html = "<p><b>実際に画面に出た判定の成績</b>（発表した時点の値と為替で計測）: ";
+  html += cur
+    ? `現行の計算式（版${curV}、${cur.from}〜）は発表 ${cur.days} 日。${cur.episodes.h5[1] ? line(cur) + "。" : "結果が出た判定はまだありません。"}
+       判定: ${VERDICT[cur.verdict] || cur.verdict}`
+    : `現行の計算式（版${curV}）の発表記録はまだありません。`;
+  if (ref && (!cur || cur.days < 60)) {
+    html += `<br>参考: 1つ前の計算式（版${refV}、${ref.from}〜${ref.to}、発表 ${ref.days} 日）では ${line(ref)}。
+      ${ref.pnl && ref.baseline ? `損益は年率 ${fmt(ref.pnl.annual, 1)}%（t値 ${ref.pnl.t}）、全ペア買い持ちは ${fmt(ref.baseline.annual, 1)}%。` : ""}`;
+  }
+  return html + "</p>";
+}
 function trackRecordHtml(s) {
   const tr = (s.track_record || {}).recomputed;
   if (!tr) return "<p>成績は次回のデータ更新後に表示されます。</p>";
   const ladder = tr.ladder.filter(r => r.threshold > 0)
     .map(r => `≧${r.threshold} で ${hitPct(r.h10)}`).join("、");
-  const pub = (s.track_record || {}).published;
-  const edge = pub && pub.current && pub.current.verdict === "edge";
-  return `<p>確定データで過去のスコアを計算し直すと（${tr.period[0]}〜${tr.period[1]}、${tr.days}営業日）、
+  const { cur } = publishedVersions(s);
+  const edge = cur && cur.verdict === "edge";
+  return `${publishedHtml(s)}
+    <p>確定データで過去のスコアを計算し直すと（${tr.period[0]}〜${tr.period[1]}、${tr.days}営業日）、
     中立でない判定の的中率は翌5営業日 <b>${hitPct(tr.overall.h5)}</b>（${tr.overall.h5[1]}件）、
     翌10営業日 <b>${hitPct(tr.overall.h10)}</b>（${tr.overall.h10[1]}件）でした。
     翌10営業日を閾値別に見ると ${ladder} で、${tr.monotonic
@@ -438,7 +474,7 @@ function trackRecordHtml(s) {
       : "閾値を上げても上がっていません。"}
     これは後から届いた金利も使って計算し直した数字で、実際に画面に出た判定より有利な参考値です。</p>
     <p>${edge
-      ? "実際に画面に出た判定の成績は、事前に決めた基準（250営業日以上・t値2以上・全ペア買い持ちを上回る）を満たしています。"
+      ? "実際に画面に出た判定の成績は、事前に決めた基準（発表250日以上・t値2以上・全ペア買い持ちよりシャープが高い）を満たしています。"
       : "<b>現状、このスコアに方向を当てる優位性は確認されていません。</b>「今どの通貨に何が効いているか」を整理する道具として使ってください。"}</p>
     <p>中立ゾーン（スコア差 ±30 未満）は2026年8月に較正した値です。${tr.monotonic ? "" :
       "今の成績では閾値を上げても的中率が上がらないので、この境界に統計的な裏付けはありません。"}

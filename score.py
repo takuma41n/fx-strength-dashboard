@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime as dt
 import json
 import math
@@ -130,6 +131,13 @@ def demean_across(matrix: dict) -> dict:
     stacked = np.vstack([matrix[k] for k in keys])
     mean = np.nanmean(stacked, axis=0)
     return {k: matrix[k] - mean for k in keys}
+
+
+def business_days_after(calendar: list, start, end: str):
+    """calendar 上で start より後かつ end 以前にある営業日の数。start が無ければ None。"""
+    if not start:
+        return None
+    return max(0, bisect.bisect_right(calendar, end) - bisect.bisect_right(calendar, start))
 
 
 def nan_safe(value, default=0.0):
@@ -501,6 +509,13 @@ def compute(data: dict) -> dict:
         # スコアは「観測ゼロで窓だけ動いた」結果である可能性がある。
         "rate_freshness": {
             ccy: {
+                # 基準日までに金利の観測が来ていない営業日数。3以上なら、その通貨の金利柱は
+                # 後から届く観測で書き換わる「暫定」の値（豪10年は週1回更新で木曜に6〜7日遅れる）
+                "lag_bd": business_days_after(
+                    calendar,
+                    (data.get("sources", {}).get(config.RATE_SOURCES[ccy]["key"], {})
+                     .get("last_date")),
+                    calendar[last]),
                 "last_date": (data.get("sources", {})
                               .get(config.RATE_SOURCES[ccy]["key"], {}).get("last_date")),
                 "stale_days": (data.get("sources", {})
@@ -570,6 +585,9 @@ def combine_weighted(pillars: dict, weights: dict) -> dict:
 # 成績の集計で使う閾値のはしごと保有期間
 THRESHOLD_LADDER = (0, 15, 30, 45, 60)
 TR_HORIZONS = (5, 10)
+# 発表時の記録の保持日数と、損益で引く往復コスト（pip）
+PUBLISHED_KEEP = 800
+PIP_COST_ROUND_TRIP = 1.5
 
 
 def hit_pct(hits_total) -> float | None:
@@ -750,7 +768,165 @@ def backtest_weights(pillars: dict, fx: dict, horizons) -> None:
     print("※ 差が数pt程度なら、この標本では優劣は判定できません。重みは据え置きが既定です")
 
 
-def backtest(result: dict) -> None:
+def _sign(x) -> int:
+    x = float(x)
+    return int(x > 0) - int(x < 0)
+
+
+def _pnl_stats(rets: list, years: float) -> dict | None:
+    """発表ごとの区間リターンから年率・シャープ・t値・最大DDを出す。"""
+    if len(rets) < 2 or years <= 0:
+        return None
+    r = np.array(rets)
+    sd = float(r.std(ddof=1))
+    equity = np.cumprod(1.0 + r)
+    peak = np.maximum.accumulate(np.concatenate([[1.0], equity]))[1:]
+    per_year = len(r) / years
+    return {
+        "periods": len(r),
+        "total": round(float(equity[-1] - 1.0) * 100, 2),
+        "annual": round(float(equity[-1] ** (1.0 / years) - 1.0) * 100, 2),
+        "sharpe": round(float(r.mean() / sd * math.sqrt(per_year)), 2) if sd > 0 else None,
+        "t": round(float(r.mean() / sd * math.sqrt(len(r))), 2) if sd > 0 else None,
+        "max_dd": round(float((equity / peak - 1.0).min()) * 100, 2),
+    }
+
+
+def published_stats(rows: list, calendar: list, close: dict) -> dict:
+    """1つの版の発表記録の成績。rows は [(日付, 記録)] の日付順。
+
+    - 日次: 中立でない判定ごとに、発表時の為替から h 営業日後の確定終値までの騰落の向きを照合
+    - 局面: 同じペアで同じ向きの判定が発表日ベースで続く一続き。入口の日から計測
+      （日次は前後で重なるので、独立に近い数え方として局面も持つ）
+    - 損益: 発表時の判定どおり各ペア1/7、次の発表時の為替まで保有。往復1.5pip
+    """
+    dates = [d for d, _ in rows]
+    idx = [bisect.bisect_left(calendar, d) for d in dates]  # 休場日なら次の営業日
+    hz = [f"h{h}" for h in TR_HORIZONS]
+
+    def fwd(p, k, h, px):
+        i = idx[k]
+        if not px or i + h >= len(calendar):
+            return None
+        c = close[p][i + h]
+        return None if np.isnan(c) else c / px - 1.0
+
+    daily = {k: [0, 0] for k in hz}
+    by_pair = {p: {"episodes": 0, **{k: [0, 0] for k in hz}} for p in config.PAIR_NAMES}
+    for p in config.PAIR_NAMES:
+        prev = 0
+        for k, (_, e) in enumerate(rows):
+            b = e["b"].get(p, 0)
+            sgn = _sign(b)
+            if sgn:
+                entry = sgn != _sign(prev)
+                if entry:
+                    by_pair[p]["episodes"] += 1
+                for h, key in zip(TR_HORIZONS, hz):
+                    r = fwd(p, k, h, e["px"].get(p))
+                    if r is None:
+                        continue
+                    daily[key][1] += 1
+                    daily[key][0] += int(_sign(r) == sgn)
+                    if entry:
+                        by_pair[p][key][1] += 1
+                        by_pair[p][key][0] += int(_sign(r) == sgn)
+            prev = b
+    episodes = {k: [sum(by_pair[p][k][0] for p in by_pair), sum(by_pair[p][k][1] for p in by_pair)]
+                for k in hz}
+
+    rets, base = [], []
+    pos_prev = {p: 0 for p in config.PAIR_NAMES}
+    for k in range(len(rows) - 1):
+        e0, e1 = rows[k][1], rows[k + 1][1]
+        r = rb = cost = 0.0
+        for p in config.PAIR_NAMES:
+            px0, px1 = e0["px"].get(p), e1["px"].get(p)
+            if not px0 or not px1:
+                continue
+            move = px1 / px0 - 1.0
+            pos = _sign(e0["b"].get(p, 0))
+            pip = 0.01 if p.endswith("JPY") else 0.0001
+            cost += abs(pos - pos_prev[p]) * (PIP_COST_ROUND_TRIP / 2) * pip / px0 / len(config.PAIR_NAMES)
+            r += pos * move / len(config.PAIR_NAMES)
+            rb += move / len(config.PAIR_NAMES)
+            pos_prev[p] = pos
+        rets.append(r - cost)
+        base.append(rb)
+
+    span = bisect.bisect_right(calendar, dates[-1]) - bisect.bisect_left(calendar, dates[0])
+    on_calendar = len(set(dates) & set(calendar))
+    years = max(span - 1, 1) / 252
+    out = {
+        "from": dates[0], "to": dates[-1], "days": len(rows),
+        "missing": max(0, span - on_calendar),
+        "daily": daily, "episodes": episodes, "by_pair": by_pair,
+        "pnl": _pnl_stats(rets, years), "baseline": _pnl_stats(base, years),
+    }
+    out["verdict"] = published_verdict(out)
+    return out
+
+
+def published_verdict(stats: dict) -> str:
+    """事前に固定した判定規則。数字を見てから基準を動かさないために config に置いている。"""
+    if stats["days"] < config.VERDICT_MIN_DAYS:
+        return "insufficient"
+    pnl, base = stats.get("pnl") or {}, stats.get("baseline") or {}
+    t, sh, bsh = pnl.get("t"), pnl.get("sharpe"), base.get("sharpe")
+    if t is not None and t >= config.VERDICT_T and sh is not None and bsh is not None and sh > bsh:
+        return "edge"
+    if t is not None and t <= -config.VERDICT_T:
+        return "adverse"
+    return "none"
+
+
+def track_record_published(published: dict, result: dict) -> dict:
+    """発表時の記録を版ごとに集計する。計算式が違う版の成績は混ぜない。"""
+    internal = result["_internal"]
+    calendar = internal["calendar"]
+    close = {p: np.array(v, dtype=float) for p, v in internal["fx"].items()}
+    by_version: dict = {}
+    for d in sorted(published):
+        by_version.setdefault(published[d].get("v", 1), []).append((d, published[d]))
+    versions = {str(v): published_stats(rows, calendar, close) for v, rows in by_version.items()}
+    return {"current_version": config.MODEL_VERSION, "versions": versions}
+
+
+VERDICT_TEXT = {
+    "insufficient": "まだ判定できない（発表日数が足りない）",
+    "edge": "優位性あり（事前に決めた基準を満たした）",
+    "adverse": "逆に外れている（t値が −2 以下）",
+    "none": "優位性は確認できない",
+}
+
+
+def print_published(pub: dict) -> None:
+    print("発表時ベースの成績（実際に画面に出た判定）")
+    print(f"判定規則: 発表 {config.VERDICT_MIN_DAYS} 日以上で、t値 ≧ {config.VERDICT_T:g} かつ"
+          "全ペア買い持ちよりシャープが高ければ「優位性あり」\n")
+    cur = str(pub["current_version"])
+    if cur not in pub["versions"]:
+        print(f"版{cur}（現行）: まだ発表の記録がありません")
+    for v in sorted(pub["versions"], key=int, reverse=True):
+        s = pub["versions"][v]
+        tag = "現行" if v == cur else "参考・計算式が違う"
+        print(f"版{v}（{tag}）: {s['from']} 〜 {s['to']}  発表 {s['days']}日（欠測 {s['missing']}日）")
+        for name, key in (("日次", "daily"), ("局面", "episodes")):
+            cells = "  ".join(f"翌{h}日 {s[key][f'h{h}'][0]}/{s[key][f'h{h}'][1]}"
+                              + (f" ({hit_pct(s[key][f'h{h}']):.1f}%)" if s[key][f'h{h}'][1] else "")
+                              for h in TR_HORIZONS)
+            print(f"  {name}  {cells}")
+        pnl, base = s.get("pnl"), s.get("baseline")
+        if pnl and base:
+            print(f"  損益  年率 {pnl['annual']:+.2f}%  シャープ {pnl['sharpe']}  t値 {pnl['t']}  "
+                  f"最大DD {pnl['max_dd']:.2f}%  ／ 全ペア買い持ち 年率 {base['annual']:+.2f}%  "
+                  f"シャープ {base['sharpe']}")
+        print(f"  判定  {VERDICT_TEXT[s['verdict']]}\n")
+
+
+def backtest(result: dict, published: dict | None = None) -> None:
+    if published:
+        print_published(track_record_published(published, result))
     tr = track_record_recomputed(result)
     print_recomputed(tr)
 
@@ -768,12 +944,33 @@ def backtest(result: dict) -> None:
     print("   件数の少ない行は統計的に有意とまでは言えません。参考値として扱ってください")
 
 
-def backfill_snapshots(existing: dict) -> dict:
-    """git 履歴の data.json から『発表時スコア』を復元する。
+def published_entry(result: dict) -> dict:
+    """その日に画面に出した値の記録。成績はこれだけで計算できる形にしておく。"""
+    return {
+        "v": config.MODEL_VERSION,
+        "t": result["computed_at"],
+        "s": {c: result["currencies"][c]["score"] for c in config.CURRENCIES},
+        "b": {p: result["pairs"][p]["bias"] for p in config.PAIR_NAMES},
+        "px": {p: result["pairs"][p]["price"] for p in config.PAIR_NAMES},
+        "lag": {c: result["rate_freshness"][c]["lag_bd"] for c in config.CURRENCIES},
+    }
 
-    改定の可視化は本来この先の分から積み上がるが、履歴に発表当時の data.json が
-    そのまま残っているので、過去分はそこから取れる。同じ日付が複数回出てくる場合は
-    最も古いコミット（＝最初に発表した値）を採用する。
+
+def merge_published(published: dict, date: str, entry: dict) -> bool:
+    """同じ日付が複数あれば、先に発表したほう（t が小さいほう）を残す。後から上書きしない。"""
+    cur = published.get(date)
+    if cur is None or entry.get("t", "") < cur.get("t", ""):
+        published[date] = entry
+        return True
+    return False
+
+
+def backfill_published(existing: dict) -> dict:
+    """git 履歴の data.json から発表時の記録を復元する。
+
+    過去の data.json は発表当時のままコミットされているので、画面に出た値をそのまま取れる
+    （2026-12 に確認: 8/31〜12/4 の発表データを現行コードで再計算すると発表値と最大0.05点差で一致）。
+    版は data.json の model_version、無ければ config.MODEL_VERSION_STARTS の日付で決める。
     """
     import subprocess
 
@@ -784,25 +981,42 @@ def backfill_snapshots(existing: dict) -> dict:
         print(f"git 履歴を読めませんでした: {exc}", file=sys.stderr)
         return existing
 
-    snapshots = dict(existing)
+    published = dict(existing)
     added = 0
-    for sha in reversed(out.stdout.split()):  # 古い順。最初の発表値を優先する
+    for sha in reversed(out.stdout.split()):  # 古い順
         try:
             blob = subprocess.run(["git", "show", f"{sha}:data.json"],
                                   cwd=HERE, capture_output=True, text=True, check=True)
-            scores = json.loads(blob.stdout).get("scores", {})
+            old = json.loads(blob.stdout)
         except (subprocess.CalledProcessError, json.JSONDecodeError, MemoryError):
             continue
-        as_of = scores.get("as_of")
-        currencies = scores.get("currencies") or {}
-        if not as_of or as_of in snapshots:
+        sc = old.get("scores") or {}
+        as_of, pairs, ccys = sc.get("as_of"), sc.get("pairs") or {}, sc.get("currencies") or {}
+        if not as_of or not sc.get("computed_at"):
             continue
-        snap = {c: currencies[c]["score"] for c in config.CURRENCIES if c in currencies}
-        if len(snap) == len(config.CURRENCIES):
-            snapshots[as_of] = snap
-            added += 1
-    print(f"発表時スコアを {added} 日分 git 履歴から復元しました（計 {len(snapshots)} 日）")
-    return snapshots
+        if any(p not in pairs for p in config.PAIR_NAMES) or any(c not in ccys for c in config.CURRENCIES):
+            continue
+        version = old.get("model_version")
+        if version is None:
+            version = max(v for v, d in config.MODEL_VERSION_STARTS.items() if d <= as_of) \
+                if as_of >= min(config.MODEL_VERSION_STARTS.values()) else 1
+        series = old.get("series") or {}
+        cal = sorted(set().union(*[set((series.get(f"fx_{p}") or {}).get("dates", []))
+                                   for p in config.PAIR_NAMES]))
+        srcs = old.get("sources") or {}
+        entry = {
+            "v": version,
+            "t": sc["computed_at"],
+            "s": {c: ccys[c]["score"] for c in config.CURRENCIES},
+            "b": {p: pairs[p]["bias"] for p in config.PAIR_NAMES},
+            "px": {p: pairs[p].get("price") for p in config.PAIR_NAMES},
+            "lag": {c: business_days_after(
+                        cal, (srcs.get(config.RATE_SOURCES[c]["key"]) or {}).get("last_date"), as_of)
+                    for c in config.CURRENCIES},
+        }
+        added += merge_published(published, as_of, entry)
+    print(f"発表時の記録を {added} 日分 git 履歴から復元しました（計 {len(published)} 日）")
+    return published
 
 
 def main() -> int:
@@ -810,7 +1024,7 @@ def main() -> int:
     parser.add_argument("--backtest", action="store_true",
                         help="スコア符号 vs 翌5/10営業日リターンの的中率を表示")
     parser.add_argument("--backfill-snapshots", action="store_true",
-                        help="git 履歴から発表時スコアを復元して data.json に保存する")
+                        help="git 履歴から発表時の記録（published）を復元して data.json に保存する")
     parser.add_argument("--quiet", action="store_true", help="サマリを表示しない")
     args = parser.parse_args()
 
@@ -819,13 +1033,14 @@ def main() -> int:
         return 1
 
     data = load_data()
+    published = dict(data.get("published") or {})
     if args.backfill_snapshots:
-        data["score_snapshots"] = backfill_snapshots(data.get("score_snapshots", {}))
+        published = backfill_published(published)
 
     result = compute(data)
 
     if args.backtest:
-        backtest(result)
+        backtest(result, published)
         return 0
 
     if not args.quiet:
@@ -847,18 +1062,20 @@ def main() -> int:
     scores = dict(result)
     # 成績は通常実行でも毎回計算して保存する。画面と README の説明に固定の数字を
     # 書くと、成績が変わっても説明だけが古いまま残る（2026-08〜12 に実際に起きた）。
-    scores["track_record"] = {"recomputed": track_record_recomputed(result)}
+    # 画面に出す値をそのまま記録する。同じ日付は最初に発表した値だけを残し、後から上書きしない。
+    # これが無いと「実際に画面に出た判定がどれだけ当たったか」を誰も検証できない。
+    # （旧 score_snapshots は通貨スコアしか持たず判定と為替を復元できないので、更新を止めて残置）
+    merge_published(published, result["as_of"], published_entry(result))
+    for old_date in sorted(published)[:-PUBLISHED_KEEP]:
+        published.pop(old_date)
+    payload["published"] = published
+
+    scores["track_record"] = {
+        "recomputed": track_record_recomputed(result),
+        "published": track_record_published(published, result),
+    }
     scores.pop("_internal", None)
     payload["scores"] = scores
-
-    # 発表時スコアを残す。同じ日付は最初の1回だけ記録し、後から上書きしない。
-    # これが無いと「発表後に何点動いたか」を誰も検証できない。
-    snapshots = dict(data.get("score_snapshots", {}))
-    snapshots.setdefault(result["as_of"],
-                         {c: result["currencies"][c]["score"] for c in config.CURRENCIES})
-    for old_date in sorted(snapshots)[:-200]:
-        snapshots.pop(old_date)
-    payload["score_snapshots"] = snapshots
 
     with open(DATA_PATH, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
