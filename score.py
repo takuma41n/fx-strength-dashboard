@@ -321,6 +321,41 @@ def pillar_idio(series: dict, fx: dict, calendar: list) -> tuple[dict, dict]:
 # 統合
 # ---------------------------------------------------------------------------
 
+# 金利の効き具合を測る4通りの設定（変化の日数, 相関の窓）。1つの設定だけで判定すると
+# 窓の取り方で符号が変わるので、4通りすべてがそろったときだけ「効いている」等と言う。
+RATE_LINK_SPECS = ((5, 120), (5, 250), (10, 120), (20, 250))
+
+
+def rate_link(rate_diff: np.ndarray, price: np.ndarray) -> dict:
+    """ペアの「金利差の変化」と「為替の変化」の相関。表示専用でスコアには入れない。
+
+    金利柱は「金利差が開けば通貨高」を全ペアに同じ符号で当てはめているが、2026-12 時点で
+    円絡みの3ペアはこの関係がほぼゼロ（USDJPY +0.03〜+0.12）、EURUSD・AUDUSD・USDCHF は
+    +0.3〜+0.7 と、ペアによって効き方が大きく違う。関係が今も効いているかを画面に出す。
+    """
+    corrs = []
+    for n, w in RATE_LINK_SPECS:
+        x = diff_n(rate_diff, n)[-w:]
+        y = pct_change_n(price, n)[-w:]
+        mask = ~(np.isnan(x) | np.isnan(y))
+        if mask.sum() < MIN_SAMPLES or np.std(x[mask]) < 1e-12 or np.std(y[mask]) < 1e-12:
+            corrs.append(None)
+            continue
+        corrs.append(round(float(np.corrcoef(x[mask], y[mask])[0, 1]), 2))
+    valid = [c for c in corrs if c is not None]
+    if len(valid) < len(corrs):
+        state = "unknown"
+    elif all(c >= 0.2 for c in valid):
+        state = "working"     # 金利差どおりに動いている
+    elif all(c <= -0.2 for c in valid):
+        state = "inverse"     # 金利差と逆に動いている
+    elif all(abs(c) < 0.15 for c in valid):
+        state = "off"         # 金利差と関係なく動いている
+    else:
+        state = "mixed"       # 設定によって結果が割れる
+    return {"corrs": corrs, "specs": [list(s) for s in RATE_LINK_SPECS], "state": state}
+
+
 def combine(pillars: dict) -> np.ndarray:
     weights = {p: config.PILLAR_WEIGHTS_FULL[p] for p in config.PHASE1_PILLARS}
     total = sum(weights.values())
@@ -453,6 +488,7 @@ def compute(data: dict) -> dict:
             "drivers": [{"pillar": p, "label": config.PILLAR_LABELS[p], "contrib": round(v, 1)}
                         for p, v in drivers],
             "proxy_rate": config.RATE_SOURCES[base]["proxy"] or config.RATE_SOURCES[quote]["proxy"],
+            "rate_link": rate_link(rate_diff, fx[name]),
         }
 
     # --- 履歴（矢印・チャート用） ---
@@ -466,17 +502,32 @@ def compute(data: dict) -> dict:
     # 金利系列は数日遅れて届くため、carry-forward した値の上を d5/d20/d60 の窓が
     # 滑る。その結果、既に発表した日付のスコアが後から書き換わる。黙って起きると
     # 「あの日の見立て」が何に対する見立てだったのか追えなくなるので、差分を出す。
-    snapshots = data.get("score_snapshots", {})
-    revisions = {}
-    for i, date in enumerate(tail):
-        snap = snapshots.get(date)
-        if not snap:
+    # 比べるのは現行の版（同じ計算式）で発表した日だけ。別の版と比べると計算式の違いまで
+    # 「改定」に数えてしまう（2026-12 まで画面に出ていた「最大53.7点」はこれが混ざっていた）。
+    # 基準日から REVISION_SETTLE_DAYS 営業日より前の日だけを「確定済み」として集計する。
+    published = data.get("published") or {}
+    settled_until = calendar[max(0, last - REVISION_SETTLE_DAYS)]
+    idx_of = {d: i for i, d in enumerate(calendar)}
+    revisions, flips, abs_by_ccy = {}, {p: [0, 0] for p in config.PAIR_NAMES}, \
+        {c: [] for c in config.CURRENCIES}
+    for date in sorted(published):
+        e = published[date]
+        if e.get("v") != config.MODEL_VERSION or date > settled_until or date not in idx_of:
             continue
-        deltas = {c: round(nan_safe(totals[c][offset + i]) - snap[c], 1)
-                  for c in config.CURRENCIES if c in snap}
-        if deltas and any(abs(v) >= 0.1 for v in deltas.values()):
+        i = idx_of[date]
+        deltas = {c: round(nan_safe(totals[c][i]) - e["s"][c], 1)
+                  for c in config.CURRENCIES if c in e.get("s", {})}
+        for c, v in deltas.items():
+            abs_by_ccy[c].append(abs(v))
+        for p, b, q in config.PAIRS:
+            if p in e.get("b", {}):
+                flips[p][1] += 1
+                flips[p][0] += int(bias_from_score(nan_safe(totals[b][i]) - nan_safe(totals[q][i]))
+                                   != e["b"][p])
+        if date >= tail[0] and deltas and any(abs(v) >= 0.1 for v in deltas.values()):
             revisions[date] = deltas
     revised_max = max((abs(v) for d in revisions.values() for v in d.values()), default=0.0)
+    settled_days = max((f[1] for f in flips.values()), default=0)
 
     regime_now = nan_safe(regime[last])
     if regime_now >= 0.35:
@@ -525,8 +576,18 @@ def compute(data: dict) -> dict:
             }
             for ccy in config.CURRENCIES
         },
-        "revisions": {"by_date": revisions, "dates": len(revisions),
-                      "max_abs": round(revised_max, 1)},
+        "revisions": {
+            "version": config.MODEL_VERSION,
+            "settled_days": settled_days,
+            "by_date": revisions, "dates": len(revisions),
+            "max_abs": round(revised_max, 1),
+            # ペアごとに「発表後に判定が変わった割合」[変わった日数, 確定済みの発表日数]
+            "by_pair_flip": flips,
+            "by_ccy_median": {c: (round(float(np.median(v)), 1) if v else None)
+                              for c, v in abs_by_ccy.items()},
+            # 現行の版の確定済みデータが溜まるまでの参考値（前の版の実測。config 参照）
+            "reference": config.REVISION_REFERENCE,
+        },
         "_internal": {"calendar": calendar, "totals": {c: totals[c].tolist() for c in config.CURRENCIES},
                       "fx": {p: fx[p].tolist() for p in config.PAIR_NAMES},
                       # --backtest 用。柱を個別に評価できないと、重みが直感のままになる。
@@ -581,6 +642,10 @@ def combine_weighted(pillars: dict, weights: dict) -> dict:
         out[ccy] = acc
     return demean_across(out)
 
+
+# 発表から何営業日たてば「確定済み」とみなして改定を数えるか。金利の遅れは最大で
+# 豪10年の6〜7営業日なので、それを超える8営業日とする。
+REVISION_SETTLE_DAYS = 8
 
 # 成績の集計で使う閾値のはしごと保有期間
 THRESHOLD_LADDER = (0, 15, 30, 45, 60)

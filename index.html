@@ -193,6 +193,12 @@ h2 { font-size: 15px; font-weight: 600; margin: 0 0 3px; }
 .driver { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); padding: 1.5px 0; }
 .driver b { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text-primary); }
 .pair-flag { font-size: 11.5px; color: var(--text-muted); margin-top: 8px; display: flex; gap: 6px; align-items: flex-start; }
+/* 判定の実績・暫定・金利の効き具合。文字は常にインク色で、警告は枠線の色だけが持つ */
+.pair-meta { margin-top: 9px; border-top: 1px solid var(--grid); padding-top: 8px; font-size: 11.5px;
+  color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; }
+.tag { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 7px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; margin-right: 5px; }
+.tag.warn { border-color: var(--warning); color: var(--text-primary); }
 
 /* --- ヒートマップ --- */
 table.grid { width: 100%; border-collapse: separate; border-spacing: 2px; font-size: 13px; }
@@ -482,6 +488,31 @@ function trackRecordHtml(s) {
     日次の判定は前後で重なっているので（10日保有なら実質的に独立なのは約1/10）、件数ほどの確かさはありません。</p>`;
 }
 
+/* --- 改定（発表後に判定が変わる）の要約 --- */
+const REVISION_MIN_DAYS = 10;   // 現行の版の確定済み発表がこれ未満なら前の版の参考値を出す
+const LAG_PROVISIONAL = 3;      // 金利がこの営業日数以上届いていなければ「暫定」
+function flipSummary(rev, pair) {
+  if (!rev) return null;
+  if ((rev.settled_days || 0) >= REVISION_MIN_DAYS && rev.by_pair_flip) {
+    const rows = pair ? [rev.by_pair_flip[pair] || [0, 0]] : Object.values(rev.by_pair_flip);
+    const changed = rows.reduce((a, r) => a + r[0], 0), total = rows.reduce((a, r) => a + r[1], 0);
+    if (total) return { pct: Math.round(changed / total * 100), days: rev.settled_days, ref: false };
+  }
+  if (rev.reference) return { pct: Math.round(rev.reference.pair_flip_pct), days: rev.reference.days, ref: true };
+  return null;
+}
+const flipText = f => !f ? "" : f.ref
+  ? `前の計算式では発表後に判定の約${f.pct}%が変わりました`
+  : `発表後に判定が変わった割合 ${f.pct}%（確定済み ${f.days}日）`;
+
+const RATE_LINK = {
+  working: ["金利差が効いている", "金利差の変化と同じ向きに為替が動いています。"],
+  off: ["金利差が効いていない", "金利差が動いても為替はそれと関係なく動いています。金利柱の寄与は割り引いて読んでください。"],
+  inverse: ["金利差と逆に動いている", "金利差の変化と逆向きに為替が動いています。金利柱はこのペアでは逆に働いている可能性があります。"],
+  mixed: ["金利差の効きは不明瞭", "測り方によって結果が割れます。"],
+  unknown: ["金利差の効きは計測中", "データが足りません。"],
+};
+
 /* --- レンダリング --- */
 function render(data, narrative) {
   const s = data.scores;
@@ -497,9 +528,13 @@ function render(data, narrative) {
   const rev = s.revisions;
   // 金利系列が数日遅れて届くため、発表済みの日付のスコアが後から書き換わる。
   // 黙って起きると「あの日の見立て」が何に対するものだったか追えなくなる。
-  const revNote = rev && rev.dates
-    ? ` ／ 発表後に改定された日 ${rev.dates}日・最大${fmt(rev.max_abs)}点`
-    : "";
+  let revNote = "";
+  if (rev && rev.settled_days === undefined && rev.dates) {
+    revNote = ` ／ 発表後に改定された日 ${rev.dates}日・最大${fmt(rev.max_abs)}点`;   // 旧形式の data.json
+  } else {
+    const f = flipSummary(rev);
+    if (f) revNote = ` ／ 金利の到着遅れで、${flipText(f)}`;
+  }
   $("#header-sub").textContent =
     `基準日 ${s.as_of} ／ データ更新 ${gen.toLocaleString("ja-JP", { dateStyle: "short", timeStyle: "short" })}${revNote}`;
 
@@ -562,16 +597,21 @@ function render(data, narrative) {
     // 金利柱は重み最大。その入力が止まっている通貨は「観測ゼロで窓だけ動いた」
     // 結果を見ている可能性があるので、鮮度を隠さない。
     const fresh = (s.rate_freshness || {})[c] || {};
+    // 金利が3営業日以上届いていない通貨の金利柱は、後から届く観測で書き換わる「暫定」の値
+    const lagging = fresh.stale || (fresh.lag_bd ?? 0) >= LAG_PROVISIONAL;
+    const lagText = fresh.lag_bd != null
+      ? `金利は基準日の ${fresh.lag_bd} 営業日前の観測まで${c === "AUD" ? "（豪10年は週1回の更新）" : ""}`
+      : (fresh.last_date ? `金利データ最終観測 ${fresh.last_date}（${fresh.stale_days}日前）` : "");
     const tipHtml = `<b>${c}</b> スコア <b>${fmt(info.score)}</b><br>
       金利（10年） <b>${fmt(info.pillars.rates)}</b><br>
       リスクレジーム <b>${fmt(info.pillars.risk)}</b><br>
       固有要因 <b>${fmt(info.pillars.idio)}</b>${info.idio_note ? "（" + info.idio_note + "）" : ""}<br>
       <span style="color:var(--text-muted)">${rate.label} ${abs(rate.value, 3)}%（20日 ${fmt(rate.d20, 0)}bp）</span>
-      ${fresh.last_date ? `<br><span style="color:${fresh.stale ? "var(--warning)" : "var(--text-muted)"}">金利データ最終観測 ${fresh.last_date}（${fresh.stale_days}日前）${fresh.stale ? " — この通貨の金利柱は新しい観測なしで動いています" : ""}</span>` : ""}
+      ${lagText ? `<br><span style="color:${lagging ? "var(--warning)" : "var(--text-muted)"}">${lagText}${lagging ? " — この通貨の金利柱は暫定で、後から届く観測で書き換わります" : ""}</span>` : ""}
       ${view ? `<br><br>Claude: 機械スコアより${view === "up" ? "強気" : "弱気"}<br>${nv.note}` : ""}`;
     out.push(`<div class="bar-row" data-tip="${encodeURIComponent(tipHtml)}">
       <div class="ccy">${c}${rate.proxy ? '<span style="color:var(--text-muted);font-weight:400">*</span>' : ""}${
-        fresh.stale ? `<span style="color:var(--warning);font-weight:400;font-size:11px" title="金利データが${fresh.stale_days}日更新されていません">⏱${fresh.stale_days}</span>` : ""}${
+        lagging ? `<span style="color:var(--warning);font-weight:400;font-size:11px" title="金利が${fresh.lag_bd ?? fresh.stale_days}営業日分まだ届いていません（暫定）">⏱${fresh.lag_bd ?? fresh.stale_days}</span>` : ""}${
         view ? `<span class="cmark ${view}">${view === "up" ? "▲" : "▼"}</span>` : ""}</div>
       <div class="bar-track"><div class="bar-axis"></div>
         <div class="bar-fill ${side}" style="${style}background:${info.score >= 0 ? "var(--pos)" : "var(--neg)"}"></div></div>
@@ -583,15 +623,19 @@ function render(data, narrative) {
     </div>`);
   }
   const hasProxy = CCY.some(c => s.currencies[c].rate.proxy);
-  out.push(`</div>${hasProxy ? '<p class="note" style="margin:12px 0 0">* 代用ソースを使っている通貨です</p>' : ""}</div>
+  const anyLag = CCY.some(c => ((s.rate_freshness || {})[c] || {}).lag_bd >= LAG_PROVISIONAL);
+  out.push(`</div>${hasProxy ? '<p class="note" style="margin:12px 0 0">* 代用ソースを使っている通貨です</p>' : ""}${
+      anyLag ? `<p class="note" style="margin:12px 0 0">⏱N は金利が N 営業日分まだ届いていない通貨です。その通貨の金利柱は暫定で、観測が届くと書き換わります（豪10年は週1回の更新）。</p>` : ""}</div>
     <div class="hidden scroll-x" id="tbl-ccy"><table class="data">
       <thead><tr><th>通貨</th><th>スコア</th><th>前日比</th><th>前週比</th>
-        <th>金利</th><th>リスク</th><th>固有</th><th>参照金利</th><th>20日変化</th></tr></thead>
+        <th>金利</th><th>リスク</th><th>固有</th><th>参照金利</th><th>20日変化</th><th>金利の遅れ</th></tr></thead>
       <tbody>${order.map(c => {
         const i = s.currencies[c];
+        const lag = ((s.rate_freshness || {})[c] || {}).lag_bd;
         return `<tr><td>${c}</td><td>${fmt(i.score)}</td><td>${fmt(i.d1)}</td><td>${fmt(i.d5)}</td>
           <td>${fmt(i.pillars.rates)}</td><td>${fmt(i.pillars.risk)}</td><td>${fmt(i.pillars.idio)}</td>
-          <td>${i.rate.label} ${abs(i.rate.value, 3)}%</td><td>${fmt(i.rate.d20, 0)}bp</td></tr>`;
+          <td>${i.rate.label} ${abs(i.rate.value, 3)}%</td><td>${fmt(i.rate.d20, 0)}bp</td>
+          <td>${lag == null ? "—" : lag + "営業日"}</td></tr>`;
       }).join("")}</tbody></table></div>
   </section>`);
 
@@ -600,8 +644,45 @@ function render(data, narrative) {
     Math.abs(s.pairs[b].score) - Math.abs(s.pairs[a].score));
   out.push(`<section>
     <h2>ペア方向性</h2>
-    <p class="note">スコア差の絶対値が大きい順。±30未満は「シグナルなし」として中立に倒しています。カード下部の数値は柱ごとの「基軸通貨 − 決済通貨」なので、通貨単体のスコア（±100）より広い範囲を取ります。</p>
+    <p class="note">スコア差の絶対値が大きい順。±30未満は「シグナルなし」として中立に倒しています。カード下部の数値は柱ごとの「基軸通貨 − 決済通貨」なので、通貨単体のスコア（±100）より広い範囲を取ります。
+      最下段は、実際に画面に出した判定の実績・金利の到着遅れによる「暫定」・金利差がこのペアに効いているかです。
+      判定は方向を当てる優位性が確認されたものではありません（「この指標の読み方」の成績欄を参照）。</p>
     <div class="pair-grid">`);
+  const pv = publishedVersions(s);
+  // 現行の版の発表が60日に満たない間は、1つ前の版の実績を「参考」として出す
+  const usePub = pv.cur && pv.cur.days >= 60 ? { st: pv.cur, ref: false } : (pv.ref ? { st: pv.ref, ref: true } : null);
+  function pairMetaHtml(name, p, usePub) {
+    const rows = [];
+    // 1) 実際に画面に出した判定の実績（局面単位の生の回数。件数が少ないので % にしない）
+    const bp = usePub && usePub.st.by_pair ? usePub.st.by_pair[name] : null;
+    if (bp) {
+      const h5 = bp.h5 || [0, 0], h10 = bp.h10 || [0, 0];
+      rows.push(`<div><span class="tag">${usePub.ref ? "実績（前の計算式・参考）" : "実績"}</span>${
+        h5[1] ? `${h5[1]}局面中 ${h5[0]}回当たり（翌5日）／ ${h10[1]}局面中 ${h10[0]}回（翌10日）`
+              : "まだ結果の出た判定がありません"}</div>`);
+    }
+    // 2) 金利の到着遅れによる暫定
+    const fr = s.rate_freshness || {};
+    const lags = [p.base, p.quote].map(c => ({ c, lag: (fr[c] || {}).lag_bd }))
+      .filter(x => x.lag != null && x.lag >= LAG_PROVISIONAL);
+    if (lags.length) {
+      const f = flipSummary(s.revisions, name);
+      rows.push(`<div><span class="tag warn">暫定</span>${lags.map(x => `${x.c}の金利が${x.lag}営業日分未着`).join("、")}。
+        ${f ? flipText(f) + "。" : ""}</div>`);
+    }
+    // 3) 金利差がこのペアに効いているか（表示のみ。スコアには入れていない）
+    const rl = p.rate_link;
+    if (rl && RATE_LINK[rl.state]) {
+      const [label, desc] = RATE_LINK[rl.state];
+      const corrs = (rl.corrs || []).map((c, i) =>
+        `${rl.specs[i][0]}日変化・${rl.specs[i][1]}日窓 <b>${c == null ? "—" : fmt(c, 2)}</b>`).join("<br>");
+      const tipHtml = `<b>${name}</b> 金利差の変化と為替の変化の相関<br>${corrs}<br><br>${desc}<br>
+        <span style="color:var(--text-muted)">4通りすべて +0.2 以上で「効いている」、すべて絶対値 0.15 未満で「効いていない」</span>`;
+      rows.push(`<div data-tip="${encodeURIComponent(tipHtml)}"><span class="tag${rl.state === "off" || rl.state === "inverse" ? " warn" : ""}">${label}</span>${
+        rl.state === "off" ? "金利柱の寄与は割り引いて読む" : rl.state === "inverse" ? "金利柱が逆に働いている可能性" : ""}</div>`);
+    }
+    return rows.length ? `<div class="pair-meta">${rows.join("")}</div>` : "";
+  }
   for (const name of pairOrder) {
     const p = s.pairs[name];
     const neutral = p.bias === 0;
@@ -626,6 +707,7 @@ function render(data, narrative) {
           <span>金利差 ${fmt(p.rate_diff, 2)}%</span><b style="color:var(--text-muted)">${fmt(p.rate_diff_d20, 0)}bp / 20日</b></div>
       </div>
       ${p.proxy_rate ? '<div class="pair-flag">* 代用ソースの金利を含むペアです</div>' : ""}
+      ${pairMetaHtml(name, p, usePub)}
     </div>`);
   }
   out.push(`</div></section>`);

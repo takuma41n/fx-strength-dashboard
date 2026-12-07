@@ -34,7 +34,8 @@ print('基準日', s['as_of'], '/ レジーム', s['regime']['label'], s['regime
 for c,i in sorted(s['currencies'].items(), key=lambda kv:-kv[1]['score']):
     print(f\"{c} {i['score']:+6.1f} (前週 {i['d5']:+.1f}) 柱={i['pillars']} {i['rate']['label']} {i['rate']['value']}% 20日{i['rate']['d20']:+.0f}bp\")
 for n,p in s['pairs'].items():
-    print(f\"{n} {p['bias_label']} 差{p['score']:+.1f} 確信度{p['conviction']:.2f} 乖離{p['divergence']:+.2f}\")
+    print(f\"{n} {p['bias_label']} 差{p['score']:+.1f} 確信度{p['conviction']:.2f} 乖離{p['divergence']:+.2f} 金利の効き={p.get('rate_link',{}).get('state')}\")
+print('金利の遅れ(営業日):', {c: v.get('lag_bd') for c, v in s.get('rate_freshness', {}).items()})
 "
 ```
 
@@ -62,6 +63,9 @@ WebSearch / WebFetch で、**機械スコアが拾えない範囲**を調べる�
   言っている。その理由が定性面にあるなら、それこそが Claude が書くべきこと
 - **確信度は「柱の向きの一致度 × スコアの大きさ」であって的中確率ではない。**
   「確信度1.00なので信頼できる」のように、確信度を見立ての根拠として書かない
+- **金利の効き（`rate_link`）が `off`（効いていない）や `inverse` のペア**: 金利柱がそのペアの
+  値動きを説明できていない。2026-12 時点では円絡みの3ペアがこれにあたり、円は介入警戒・日銀・
+  リスク回避など金利差以外の材料で動いている。そこを定性面で補うのが見立ての仕事
 - **AUD の金利柱は暫定になりやすい**: 豪10年（RBA）は週1回しか更新されず、
   木曜には6〜7営業日遅れる。遅れている間の AUD の金利柱は、新しい観測なしで動いている
 - **CHF**: SNBの動きは数値に出にくいので定性面で補う（金利柱はスイス連邦債10年）
