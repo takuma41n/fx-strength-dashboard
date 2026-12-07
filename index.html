@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FX通貨強弱・方向性ダッシュボード</title>
+<title>FX通貨強弱ダッシュボード（市場ベース）</title>
 <style>
 /* ------------------------------------------------------------------
    カラートークン
@@ -258,8 +258,8 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
 <div class="wrap">
 
 <header>
-  <h1>FX通貨強弱・方向性ダッシュボード</h1>
-  <span class="badge" id="phase-badge">Phase 1</span>
+  <h1>FX通貨強弱ダッシュボード</h1>
+  <span class="badge" id="model-badge" title="金利・株・VIX・商品の値動きだけから計算しています">市場ベース</span>
   <nav class="tabs"><a href="./" class="on">FX</a><a href="commodities.html">コモディティ</a></nav>
   <span class="spacer"></span>
   <button class="ghost" id="theme-btn" type="button">テーマ切替</button>
@@ -274,6 +274,9 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
     <h3>何を見ているか</h3>
     <p>USD / EUR / JPY / GBP / AUD / CHF の6通貨をそれぞれスコア化し、その差からペアの方向性を出しています。
     メイン7ペアはこの6通貨で閉じるので、通貨のスコアが決まればペアの方向は自動的に決まります。</p>
+    <p>使っているのは<em>市場の値動き</em>（各国10年国債利回り・株価・VIX・HYスプレッド・銅・原油など）だけです。
+    インフレや雇用などのマクロ統計、中銀の政策見通しは入っていません。それらは「Claude の見立て」で補います。
+    つまりこのスコアは「市場がすでに織り込んだもの」を通貨ごとに整理したもので、「これから織り込まれるもの」の予測ではありません。</p>
 
     <h3>「水準」ではなく「変化」で見る</h3>
     <p>数日〜2週間のスイングで為替を動かすのは金利の絶対水準ではなく変化です。
@@ -293,14 +296,13 @@ details code { font-size: 12px; background: var(--hover); padding: 1px 5px; bord
     <div id="track-record"><p>読み込み中…</p></div>
 
     <h3>金利差 vs 為替の乖離</h3>
-    <p>柱①（金利）と柱④（リスク）は市場が<em>既に織り込んでいるもの</em>、
-    柱②（インフレ）と柱③（景気）は<em>これから織り込まれるもの</em>です。
-    乖離パネルは前者と価格のズレを見ています。プラスなら金利差の動き以上に為替が動いている（走りすぎ）、
+    <p>乖離パネルは、金利差の動きと為替の動きのズレを見ています。プラスなら金利差の動き以上に為替が動いている（走りすぎ）、
     マイナスなら金利差が動いたのに為替が追随していない（出遅れ）ことを示します。</p>
 
-    <h3>Phase 1 の限界</h3>
-    <p>現在は日次で取れる市場データのみで、全体設計のウェイトの73%を実装しています。
-    インフレ（12%）と景気・雇用（15%）の柱は Phase 2 で各国の公式統計APIから追加します。
+    <h3>このスコアに入っていないもの</h3>
+    <p>当初はインフレ（12%）と景気・雇用（15%）の柱を各国の公式統計から足す計画でしたが、見送りました。
+    月次の統計を足しても数日〜2週間の方向を当てる力が上がる見込みが薄く、マクロ材料は「Claude の見立て」で扱うほうが
+    中身を説明できるためです。いまの重みは金利40%・リスク25%・固有要因8%を合計1に直したものです。
     金利の柱は全通貨とも10年国債利回りで揃えています。もとは2年（政策期待を代表する年限）でしたが、
     CHF だけ2年の無料日次ソースが全滅していたためです。10年は政策期待に加えてタームプレミアムも
     含む点に注意してください。</p>
@@ -523,7 +525,7 @@ function render(data, narrative) {
   const strongest = order[0], weakest = order[order.length - 1];
   const maxAbs = Math.max(50, ...CCY.map(c => Math.abs(s.currencies[c].score)));
 
-  $("#phase-badge").textContent = `Phase ${data.phase} · 実装ウェイト ${Math.round(s.implemented_weight * 100)}%`;
+  if (data.model_version) $("#model-badge").textContent = `市場ベース · 計算式 版${data.model_version}`;
   const gen = new Date(data.generated_at);
   const rev = s.revisions;
   // 金利系列が数日遅れて届くため、発表済みの日付のスコアが後から書き換わる。
@@ -714,15 +716,13 @@ function render(data, narrative) {
 
   /* ===== 柱別ヒートマップ ===== */
   const pillars = Object.keys(s.pillar_weights);
-  const future = [["inflation", "インフレ"], ["growth", "景気・雇用"]];
+  const pillarTotal = pillars.reduce((a, p) => a + s.pillar_weights[p], 0) || 1;
   out.push(`<section>
     <h2>柱別スコア</h2>
-    <p class="note">行が通貨、列が柱。数値は6通貨平均をゼロに揃えた相対値。
-      点線の列は Phase 2 で追加予定です。</p>
+    <p class="note">行が通貨、列が柱。数値は6通貨平均をゼロに揃えた相対値。列見出しの%は合計スコアでの重みです。</p>
     <div class="card scroll-x"><table class="grid">
       <thead><tr><th class="row-h"></th>
-        ${pillars.map(p => `<th>${s.pillar_labels[p]}<br><span style="color:var(--text-muted);font-weight:400">${Math.round(s.pillar_weights[p] * 100)}%</span></th>`).join("")}
-        ${future.map(([k, l]) => `<th style="color:var(--text-muted)">${l}<br><span style="font-weight:400">${Math.round((k === "inflation" ? 0.12 : 0.15) * 100)}%</span></th>`).join("")}
+        ${pillars.map(p => `<th>${s.pillar_labels[p]}<br><span style="color:var(--text-muted);font-weight:400">${Math.round(s.pillar_weights[p] / pillarTotal * 100)}%</span></th>`).join("")}
         <th>合計</th></tr></thead>
       <tbody>${order.map(c => {
         const i = s.currencies[c];
@@ -732,7 +732,6 @@ function render(data, narrative) {
           return `<td data-tip="${encodeURIComponent(t)}" style="background:${washColor(v, 70)}">${fmt(v, 0)}</td>`;
         }).join("");
         return `<tr><th class="row-h">${c}</th>${cells}
-          ${future.map(() => '<td class="na">Phase 2</td>').join("")}
           <td style="background:${washColor(i.score, maxAbs)};font-weight:600">${fmt(i.score, 0)}</td></tr>`;
       }).join("")}</tbody>
     </table></div>
@@ -847,7 +846,7 @@ function render(data, narrative) {
     try {
       const nr = await fetch("narrative.json?t=" + Date.now());
       if (nr.ok) narrative = await nr.json();
-    } catch (_) { /* Phase 3 まで存在しなくてよい */ }
+    } catch (_) { /* narrative.json は無くても表示できる */ }
     render(data, narrative);
   } catch (err) {
     $("#app").innerHTML = `<p class="loading err">${err.message}</p>
